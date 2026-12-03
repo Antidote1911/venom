@@ -1,16 +1,22 @@
-# Venom Container Format — Version 2
+# Venom Container Format — Version 3
 
 Spécification binaire précise du format de conteneur chiffré `.vnm`.
 Toutes les valeurs multi-octets sont en **little-endian**.
 Tous les octets non documentés dans les zones de slots inutilisés sont remplis
 d'octets aléatoires cryptographiquement sûrs (deniabilité plausible).
 
-Le format 1 n'est plus pris en charge : un conteneur v1 (reconnaissable au
-marqueur `VNMB` en clair à l'offset 68) est refusé avec une erreur explicite.
+Les formats 1 et 2 ne sont plus pris en charge et sont refusés avec une
+erreur explicite : v1 est reconnaissable au marqueur `VNMB` en clair à
+l'offset 68 ; v2 est reconnu quand le mot de passe (ou la clé) ouvre un slot
+destinataire avec les anciennes AAD (`vnm:pw:v1` / `vnm:key:v1`).
 
-**Principe du format 2** : sans le mot de passe caché, un conteneur avec volume
-caché est identique à un conteneur sans : même taille, même en-tête extérieur,
-aucun marqueur en clair nulle part (slots, en-têtes, slots destinataires).
+**Principe** : sans le mot de passe caché, un conteneur avec volume caché est
+identique à un conteneur sans : même taille, même en-tête extérieur, aucun
+marqueur en clair nulle part (slots, en-têtes, slots destinataires).
+
+**Apports du format 3** : chaque slot destinataire est lié à son conteneur et
+à son index (AAD), les champs en clair de l'en-tête sont authentifiés, et les
+key slots sont repérés par un masque chiffré au lieu d'un compteur en clair.
 
 ---
 
@@ -64,19 +70,28 @@ Taille minimale d'un fichier conteneur :
 ```
 Offset  Taille  Type        Description
 ──────────────────────────────────────────────────────────────────────────
-0       64      [u8; 64]    aléatoire (non utilisé)
+0       64      [u8; 64]    nonce du conteneur — aléatoire, fixé à la création,
+                            jamais modifié (changé seulement par la rotation
+                            de K_master) ; entre dans l'AAD des slots
+                            destinataires (§3)
 64       1      u8          aléatoire
 65       1      u8          kdf_profile_id
                               0 = interactive  (m=65 536 KiB, t=3, p=4)
                               1 = sensitive    (m=262 144 KiB, t=4, p=4)
 66       1      u8          num_password_slots  (0–8)
-67       1      u8          num_key_slots       (0–8)
-68     444      bloc scellé seal(K_master, cipher, b"vnm:header:outer:v2", corps)
+67       1      u8          aléatoire
+68     444      bloc scellé seal(K_master, cipher,
+                                 b"vnm:header:outer:v3" ‖ en-tête[0..68], corps)
 ──────────────────────────────────────────────────────────────────────────
 ```
 
-Les octets 65–67 sont en clair et non authentifiés ; le volume extérieur
-n'étant pas secret, ils ne révèlent rien du volume caché.
+Les octets 0–67 sont en clair mais **authentifiés** : ils font partie de l'AAD
+du corps, toute modification fait échouer le déchiffrement de l'en-tête. Ils
+sont lus avant (nombre de password slots à essayer, nonce), puis vérifiés.
+Le nombre de key slots n'est plus en clair : les 8 key slots sont toujours
+essayés et ceux qui sont occupés sont donnés par `key_slot_mask` (corps).
+Le volume extérieur n'étant pas secret, ces champs ne révèlent rien du volume
+caché.
 
 ### 2.2 En-tête caché (`[EOF−512..EOF]`, backup `[512..1024]`)
 
@@ -88,7 +103,8 @@ Offset  Taille  Type        Description
 0       64      [u8; 64]    sel Argon2id ; bit de poids faible de l'octet 0
                             = kdf_profile (0 interactive, 1 sensitive)
 64       4      [u8; 4]     aléatoire
-68     444      bloc scellé seal(K_hidden, cipher, b"vnm:header:hidden:v2", corps)
+68     444      bloc scellé seal(K_hidden, cipher,
+                                 b"vnm:header:hidden:v3" ‖ en-tête[0..68], corps)
 ──────────────────────────────────────────────────────────────────────────
 ```
 
@@ -118,8 +134,8 @@ Le bloc scellé (voir §4) remplit exactement les 444 octets :
 ```
 Offset  Taille  Type        Description
 ──────────────────────────────────────────────────────────────────────────
-0        4      [u8; 4]     magic b"VNM2" (chiffré)
-4        4      u32 LE      version = 2
+0        4      [u8; 4]     magic b"VNM3" (chiffré)
+4        4      u32 LE      version = 3
 8        8      u64 LE      data_area_offset = 16 248
 16       8      u64 LE      outer_slots
                               en-tête extérieur : N, capacité totale du fichier
@@ -131,7 +147,9 @@ Offset  Taille  Type        Description
 40       8      u64 LE      created_at — timestamp Unix en secondes
 48      64      [u8; 64]    label — UTF-8 null-paddé
 112     16      [u8; 16]    container_id — identifiant pour l'anti-rollback
-128   body−128  [u8]        zéros
+128      1      u8          key_slot_mask — bit j = key slot j occupé
+                            (en-tête extérieur ; 0 dans l'en-tête caché)
+129   body−129  [u8]        zéros
 ──────────────────────────────────────────────────────────────────────────
 ```
 
@@ -152,6 +170,18 @@ Total                   15 224 octets
 
 Les slots inutilisés et les octets de remplissage sont aléatoires.
 
+**Liaison des slots** : l'AAD de chaque slot contient le nonce du conteneur
+(en-tête extérieur `[0..64]`) et l'index du slot :
+
+```
+aad_slot(label, i) = label ‖ nonce_conteneur (64 B) ‖ i (1 octet)
+```
+
+Un slot copié depuis un autre conteneur, ou déplacé à un autre index, ne se
+déchiffre plus. Les password slots sont contigus (0..n) ; un key slot retiré
+est remplacé par des octets aléatoires sans déplacer les autres (ils sont liés
+à leur index), et son index pourra être réutilisé.
+
 ### 3.1 Password slot (168 octets)
 
 Chaque slot chiffre `K_master` avec une clé dérivée du mot de passe.
@@ -169,7 +199,7 @@ Offset  Taille  Type         Description
 
 ```
 slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])
-K_master = open(slot_key, Triple, aad=b"vnm:pw:v1", slot[33..168])
+K_master = open(slot_key, Triple, aad=aad_slot(b"vnm:pw:v3", i), slot[33..168])
 ```
 
 ### 3.2 Hybrid key slot (1 735 octets)
@@ -201,9 +231,30 @@ hybrid_key    = BLAKE3_derive_key(
 )
 Pour chaque cipher {XChaCha20-Poly1305, Deoxys-II-256, Serpent-256-EAX, Triple} :
   E = seal_overhead(cipher) + 32
-  K_master = open(hybrid_key, cipher, aad=b"vnm:key:v1", slot[1600..1600+E])
+  K_master = open(hybrid_key, cipher, aad=aad_slot(b"vnm:key:v3", j), slot[1600..1600+E])
   Si succès → cipher découvert
 ```
+
+### 3.3 Révocation et rotation de K_master
+
+Retirer un destinataire efface son slot, mais celui qui a déjà ouvert le
+conteneur connaît `K_master` et pourrait lire une copie modifiée plus tard.
+`VnmContainer::rotate_master_key(keep)` révoque pour de bon :
+
+1. copie brute du fichier à côté (`.<nom>.rotate.tmp`, même système de
+   fichiers) ;
+2. nouvelle `K_master`, tous les slots utilisés du volume extérieur
+   rechiffrés avec les nouvelles clés de slot, bloc d'allocation réécrit
+   (génération + 1, racine Merkle recalculée) ;
+3. zone destinataires réécrite : octets aléatoires puis uniquement les
+   destinataires de `keep` (mots de passe et/ou clés publiques, redonnés par
+   l'appelant), liés à un **nouveau** nonce de conteneur ;
+4. en-têtes extérieurs réécrits, fsync, puis `rename` atomique sur l'original.
+
+Les zones libres et le volume caché éventuel sont copiés tels quels (le volume
+caché garde sa propre clé). Il faut l'espace disque d'une copie du conteneur.
+Un destinataire révoqué qui a gardé une copie de l'ancien fichier peut
+toujours lire ce qu'elle contenait, mais rien de ce qui est écrit ensuite.
 
 ---
 
@@ -449,7 +500,7 @@ Offset   Taille  Type        Description
 1 689     64     [u8; 64]    argon2_salt (aléatoire)
 1 753      1     u8          kdf_profile (0=interactive, 1=sensitive)
 1 754    144     VNMB block  AEAD(derived_key, XChaCha20-Poly1305,
-                               aad=b"vnm:key:protect:v1",
+                               aad = b"vnm:key:protect:v2" ‖ bytes[0..1754],
                                plaintext = x25519_sk(32) ‖ mlkem_seed(64))
                              32 (VNMB header) + 96 (plaintext) + 16 (tag) = 144
 ──────────────────────────────────────────────────────────────────────────
@@ -460,6 +511,14 @@ Dérivation de la clé de protection :
 ```
 derived_key = Argon2id(passphrase, salt=bytes[1689..1753], profile=bytes[1753])
 ```
+
+Les fichiers protégés écrits par cette version ont `version = 2` (octets 4–7)
+et une AAD qui couvre tout l'en-tête public (label, fingerprint, clés
+publiques, sel, profil) : modifier l'un d'eux fait échouer la phrase secrète.
+Les fichiers `version = 1` restent lisibles (AAD `b"vnm:key:protect:v1"`).
+
+Les fichiers contenant une clé privée sont créés directement en mode 0600
+(fichier temporaire dans le même dossier, fsync, puis `rename`).
 
 ### 6.3 Fichier `.pub` — clé publique seule (1 688 octets)
 
@@ -619,21 +678,25 @@ l'aveugle pour préserver l'anonymat des destinataires.
 ```
 0. Si en-tête[68..72] = b"VNMB" → conteneur v1, refusé (InvalidFormat).
 
-1. Lire kdf_profile, num_password_slots, num_key_slots dans l'en-tête [0..512]
-   (si les deux compteurs valent 0, prendre ceux du backup EOF-1024).
+1. Lire num_password_slots et le nonce du conteneur dans l'en-tête [0..512]
+   et dans le backup EOF-1024 (si les deux copies diffèrent, les deux nonces
+   sont essayés et le plus grand compteur est pris ; ils sont vérifiés à
+   l'étape 3).
 
 2. Récupérer K_master depuis les slots :
-   a. Pour chaque password slot i à offset (1024 + i×168) :
+   a. Pour chaque password slot i < num_password_slots, offset (1024 + i×168) :
         slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])
-        K_master = open(slot_key, Triple, aad=b"vnm:pw:v1", slot[33..168])
-   b. Pour chaque key slot j à offset (2368 + j×1735) :
+        K_master = open(slot_key, Triple, aad=aad_slot(b"vnm:pw:v3", i), slot[33..168])
+   b. Pour chacun des 8 key slots j, offset (2368 + j×1735) :
         shared_secret = ML-KEM-Decaps + X25519
-        Pour chaque cipher : K_master = open(shared_secret, cipher, aad=b"vnm:key:v1", …)
+        Pour chaque cipher : K_master = open(shared_secret, cipher, aad=aad_slot(b"vnm:key:v3", j), …)
+   Si un slot s'ouvre avec l'AAD v2 (b"vnm:pw:v1" / b"vnm:key:v1") →
+   conteneur v2, refusé (InvalidFormat).
 
 3. Déchiffrer l'en-tête extérieur avec K_master :
    Pour chaque copie {[0..512], [EOF-1024..EOF-512]} :
      Pour chaque cipher {XChaCha20, DeoxysII, Serpent-EAX, Triple} :
-       corps = open(K_master, cipher, b"vnm:header:outer:v2", en-tête[68..512])
+       corps = open(K_master, cipher, b"vnm:header:outer:v3" ‖ en-tête[0..68], en-tête[68..512])
        Si succès → cipher du conteneur découvert
 
 4. Charger le bloc d'allocation (slot 0) : bitmap + génération + racine Merkle.
@@ -649,7 +712,7 @@ Si le mot de passe n'ouvre pas le volume extérieur, essai du volume caché :
 1. Pour chaque copie distincte {[EOF-512..EOF], [512..1024]} (le backup est
    sauté s'il est identique au primaire) :
      K_hidden = Argon2id(password, salt=hdr[0..64], profile=hdr[0] & 1)
-     Pour chaque cipher : corps = open(K_hidden, cipher, b"vnm:header:hidden:v2", hdr[68..512])
+     Pour chaque cipher : corps = open(K_hidden, cipher, b"vnm:header:hidden:v3" ‖ hdr[0..68], hdr[68..512])
 2. Si succès : slots du volume caché = [hidden_start .. hidden_start + outer_slots)
 ```
 

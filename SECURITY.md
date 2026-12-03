@@ -47,17 +47,60 @@ to `master`. There are no backport branches.
 Every slot is independently authenticated. Bit-flip attacks and slot-swap
 attacks are detected before decryption completes.
 
+### Recipient Slots and Header (format v3)
+
+- Each recipient slot's AAD contains the container nonce (outer header bytes
+  0..64, fixed at creation) and the slot index: a slot copied from another
+  container, or moved to another index, does not decrypt.
+- The outer header's plaintext prefix (nonce, KDF profile, password slot
+  count) is part of the header body's AAD: tampering with it makes the header
+  fail to decrypt.  The key slot count is no longer in clear (encrypted
+  `key_slot_mask`; all 8 key slots are tried).
+- Format 2 containers are refused with an explicit error.
+
+### Revocation
+
+Removing a recipient overwrites its slot, but whoever already opened the
+container knows `K_master`.  `VnmContainer::rotate_master_key(keep)` revokes
+for real: new `K_master`, every used outer slot re-encrypted, recipient area
+rewritten with only the listed passwords / public keys and a new container
+nonce.  The work is done on a copy that atomically replaces the original.
+A revoked recipient who kept a copy of the old file can still read what it
+contained, nothing written afterwards.  Not yet exposed in the GUI.
+
 ### Key Memory Protection
 
 The master key (`K_master`) is generated and decrypted directly into
 `mlock(2)`-pinned heap pages, preventing the OS from writing it to the
 swap file. The memory is also zeroed via `Zeroize` on drop.
 
+- Each locked value has its own page (munlock is per page and not
+  reference-counted), marked `MADV_DONTDUMP` on Linux (not in core dumps).
+- If `mlock` fails (e.g. `RLIMIT_MEMLOCK`), a warning is printed once on
+  stderr and `LockedMemory::is_locked()` returns false.
+- Transient secrets are zeroized on drop: Argon2id outputs, per-slot keys,
+  Triple subkeys, X25519 / ML-KEM shared secrets and the hybrid key, private
+  key scalars (`HybridPrivateKey`), slot plaintext buffers before encryption.
+- Qt GUI: password fields are cleared once read, and the `QString` copies and
+  UTF-8 buffers passed to the core are overwritten after use (best effort:
+  copies made by Qt itself are out of reach).
+
+### Key Files
+
+- Files holding a private key are created with mode 0600 from the start
+  (temporary file in the same directory, fsync, rename).
+- Passphrase-protected `.key` files (version 2) authenticate their whole
+  public header (label, fingerprint, public keys, salt, KDF profile) as AAD.
+  Version 1 files are still read.
+
 ### Anti-Rollback
 
 Each container carries a monotonically increasing generation counter in its
 allocation block. On every `flush()`, the counter is incremented and the new
-value is persisted to `~/.config/venom/rollback.json`. On the next open,
+value is persisted to `<config>/rollback.json` (`$VENOM_CONFIG_DIR`,
+`$XDG_CONFIG_HOME/venom`, `~/.config/venom` or `%APPDATA%\venom`). Updates
+are locked read-modify-write with an atomic rename; an unreadable state file
+is an error (`RollbackStateUnreadable`), not a silent reset. On the next open,
 if the container's generation is lower than the stored baseline,
 `VnmError::RollbackDetected` is returned — the container may have been
 replaced with an older copy (backup replay, cloud sync regression).
@@ -126,7 +169,7 @@ slots out of the allocator for that session; nothing about it is written to
 disk. It is not yet exposed in the GUI.
 
 **Limits.**
-- After the hidden volume has been mounted, `~/.config/venom/rollback.json`
+- After the hidden volume has been mounted, `rollback.json`
   holds one more container id than there are containers: a local trace.
 - Format v1 containers (before this change) leaked the hidden volume (file
   size, plaintext markers, outer header slot count) and are no longer opened.
@@ -165,7 +208,7 @@ returned to the free list. Deleted files leave no recoverable ciphertext.
 | `argon2 0.5` | Argon2id (RFC 9106) | RustCrypto, kept up to date |
 | `blake3 1` | BLAKE3 — hashing, `derive_key()` (Triple subkeys, KEM combiner, per-slot keys), Merkle tree, fingerprints | kept up to date |
 | `zeroize` | Memory zeroing on drop | RustCrypto, kept up to date |
-| `libc` | `mlock(2)` / `munlock(2)` | Unix only, for K_master swap protection |
+| `libc` | `mlock(2)` / `munlock(2)` / `madvise(2)` | Unix only, for K_master swap and core-dump protection |
 
 Dependencies are reviewed on each update. `cargo audit` is recommended
 before any release build.

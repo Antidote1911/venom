@@ -85,29 +85,37 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
 
 ## 4. Sécurité
 
-- [ ] Révoquer un destinataire ne change pas `K_master` : celui qui l'a déjà
-  extraite garde l'accès. → Rotation de `K_master` à la révocation.
-- [ ] AAD des slots destinataires constante : la lier au conteneur et à
-  l'index du slot.
-- [ ] Champs d'en-tête en clair non authentifiés.
+- [x] Révoquer un destinataire ne change pas `K_master` : celui qui l'a déjà
+  extraite garde l'accès. → `rotate_master_key(keep)` : nouvelle `K_master`,
+  données rechiffrées sur une copie remplacée atomiquement, seuls les
+  destinataires listés sont gardés (Rust seulement, pas encore dans la GUI).
+- [x] AAD des slots destinataires constante : la lier au conteneur et à
+  l'index du slot. → Format v3 : AAD = label ‖ nonce du conteneur ‖ index ;
+  v2 refusé avec un message clair.
+- [x] Champs d'en-tête en clair non authentifiés. → Préfixe en clair dans
+  l'AAD de l'en-tête ; nombre de key slots remplacé par un masque chiffré.
 - [x] Sel de 64 octets de l'en-tête externe : documenté comme aléatoire
-  (format v2).
-- [ ] Fichiers `.key` : écrits puis passés en `chmod 600`, donc brièvement
-  lisibles selon l'umask. → Les créer directement en 0600.
-- [ ] En-tête public d'une clé protégée non authentifié. → Le mettre en AAD
-  (`PROTECT_AAD` est constante).
-- [ ] Mémoire : `TripleKeys`, clés de slot, `as_array_32`, textes clairs et
+  (format v2) ; c'est le nonce du conteneur en v3.
+- [x] Fichiers `.key` : écrits puis passés en `chmod 600`, donc brièvement
+  lisibles selon l'umask. → Créés directement en 0600 (temporaire + rename).
+- [x] En-tête public d'une clé protégée non authentifié. → AAD v2 =
+  label ‖ en-tête public ; les fichiers v1 restent lisibles.
+- [x] Mémoire : `TripleKeys`, clés de slot, `as_array_32`, textes clairs et
   secrets intermédiaires (X25519, ML-KEM) non effacés.
-- [ ] Échec de `mlock` ignoré ; pas de `MADV_DONTDUMP`.
-- [ ] Côté Qt, les mots de passe restent dans des `QString` jamais effacées.
-- [ ] Anti-rollback : `rollback.json` écrit de façon non atomique ; un
+- [x] Échec de `mlock` ignoré ; pas de `MADV_DONTDUMP`. → Avertissement +
+  `is_locked()`, `MADV_DONTDUMP`, une page par valeur verrouillée (munlock
+  libérait aussi les autres clés de la même page).
+- [x] Côté Qt, les mots de passe restent dans des `QString` jamais effacées.
+  → Champs vidés après lecture, copies écrasées (au mieux).
+- [x] Anti-rollback : `rollback.json` écrit de façon non atomique ; un
   fichier illisible fait perdre silencieusement toutes les références.
-  Conséquence visible : les tests anti-rollback (`rollback_detected_…`,
-  `reset_rollback_…`) échouent de temps en temps quand les tests tournent en
-  parallèle, car ils partagent `~/.config/venom/rollback.json`.
-- [ ] `HOME` n'existe pas sous Windows (rollback, magasin de clés).
-- [ ] Dépendances crypto en versions RC (`chacha20poly1305 0.11.0-rc.3`,
-  `eax`, `deoxys`) : passer à des versions stables ou épingler précisément.
+  → Verrou + relecture + rename atomique ; fichier illisible = erreur. Les
+  tests anti-rollback ne sont plus instables.
+- [x] `HOME` n'existe pas sous Windows (rollback, magasin de clés). →
+  `paths::config_dir()` (`VENOM_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`,
+  `APPDATA`), utilisé aussi par la FFI et la GUI.
+- [x] Dépendances crypto en versions RC (`chacha20poly1305 0.11.0-rc.3`,
+  `eax`, `deoxys`) : passées aux versions stables (0.11.0, 0.6.1, 0.2.1).
 
 ## 5. FFI et GUI
 

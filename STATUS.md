@@ -23,7 +23,7 @@ venom/
 │   │   ├── storage/     SlotStore (per-slot BLAKE3 key derivation, BLAKE3 Merkle tree),
 │   │   ├── storage/     SlotStore, VaultNode, DirectoryBlock, FileBlock
 │   │   └── fs/          VnmContainer API, FUSE (Unix), WinFSP (Windows)
-│   ├── tests/           41 integration tests
+│   ├── tests/           54 integration tests
 │   └── examples/        mount_test — diagnostic CLI tool
 └── venom/        Qt6/C++20 frontend
     └── src/
@@ -50,17 +50,18 @@ venom/
 [EOF-512..EOF]   Hidden header primary (or random bytes)
 ```
 
-Version 1 containers are no longer opened (they leaked the hidden volume).
+Version 1 and 2 containers are no longer opened (v1 leaked the hidden volume; v2 lacked recipient-slot binding).
 
 **Key design**: `K_master` is a random 32-byte key, never derived from a password.
-Credentials only serve to decrypt `K_master`. Adding or revoking a recipient
-**never re-encrypts any data**.
+Credentials only serve to decrypt `K_master`. Adding or removing a recipient
+**never re-encrypts any data**; `rotate_master_key` does, to revoke for real.
 
 - [x] Slot layout, header format, allocation bitmap, file chain — definitive
 - [x] **Format v2** — no plaintext marker anywhere; same file size and outer header with or without a hidden volume; `open_protected` keeps the hidden volume safe while writing to the outer one
+- [x] **Format v3** — recipient slots bound to their container and index; plaintext header fields authenticated; key slots tracked by an encrypted mask
 - [x] Serialization: MessagePack (`rmp-serde`, named fields) — readable from any language
 - [x] Header backup: outer at EOF-1024 (geographic separation), hidden at [512..1024]
-- [x] Anti-rollback: monotonic generation counter in allocation block + `~/.config/venom/rollback.json`
+- [x] Anti-rollback: monotonic generation counter in allocation block + `<config>/rollback.json` (locked, atomic writes)
 
 ### Cipher algorithms
 
@@ -132,14 +133,15 @@ If ML-KEM-1024 has a classical weakness → X25519 still holds.
 - [x] `VnmContainer::open(path, OpenCredential::Password(pw))`
 - [x] `VnmContainer::open(path, OpenCredential::PrivateKey(&hybrid_key))`
 - [x] `add_key_recipient(&HybridPublicKey)` — no data re-encryption
-- [x] `remove_key_recipient(&fingerprint)` — wipes slot with random bytes
+- [x] `remove_key_recipient(slot_index)` — wipes slot with random bytes (other slots stay in place)
+- [x] `rotate_master_key(&[Recipient])` — new `K_master`, data re-encrypted on a copy, atomic replace; only the listed recipients are kept
 - [x] `list_recipients()` → type + slot_index per slot
 
 ### Hybrid key file format
 
 **`.key`** — complete keypair (two variants, distinguished by `protected` byte):
 
-*Unprotected* (1 785 bytes — relies on `chmod 600`):
+*Unprotected* (1 785 bytes — relies on file mode 0600, set at creation):
 ```
 b"VKEY" + version u32 + created_at u64 + label[64] + fingerprint[8]
         + x25519_pk[32] + mlkem_ek[1568]   ← PUBLIC, always in plaintext
@@ -155,7 +157,7 @@ b"VKEY" + version + created_at + label + fingerprint
         + argon2_salt[64] + kdf_profile[1]
         + encrypt_block(                    ← private, XChaCha20-Poly1305 AEAD
             Argon2id(passphrase, salt),
-            aad = "vnm:key:protect:v1",
+            aad = "vnm:key:protect:v2" || bytes[0..1754]   (v1 files: "vnm:key:protect:v1"),
             x25519_sk[32] || mlkem_seed[64]
           ) = 144 bytes
 ```
@@ -174,7 +176,8 @@ VnmContainer::open(path, OpenCredential::Password(pw))
 VnmContainer::open(path, OpenCredential::PrivateKey(&hybrid_key))
 container.add_key_recipient(&hybrid_pub)
 container.add_password_recipient(&new_password)
-container.remove_key_recipient(&fingerprint)
+container.remove_key_recipient(slot_index)
+container.rotate_master_key(&[Recipient::Password(pw), Recipient::PublicKey(&pk)])
 container.list_recipients() -> Vec<RecipientInfo>
 container.read_node / write_node / update_node / free_node / flush
 ```
@@ -196,8 +199,12 @@ container.read_node / write_node / update_node / free_node / flush
 | Suite | Count | Covers |
 |-------|------:|--------|
 | `crypto_tests` | 14 | XChaCha20 / Deoxys-II-256 / Serpent-256-EAX / Triple AEAD, wrong key, AAD binding, tamper, KDF, Triple container create/open |
-| `container_tests` | 18 | create/open (all 4 ciphers), wrong password, CRUD, persistence, hidden volume, hybrid KEM, add recipient, multiple recipients, key file passphrase, rollback detection, Merkle verification, Merkle tamper detection |
-| `fuse_cache_tests` (inline) | 11 | cache lifecycle, large-file chunk roundtrip, write-through, rename, unlink |
+| `container_tests` | 21 | create/open (all 4 ciphers), wrong password, CRUD, persistence, hidden volume, hybrid KEM, add recipient, multiple recipients, key file passphrase, rollback detection, Merkle verification, Merkle tamper detection |
+| `deniability_tests` | 8 | same size / capacity with or without hidden volume, no plaintext marker, slot entropy, protected mode, v1 rejected |
+| `recipient_tests` | 6 | slot bound to container and index, authenticated header fields, key slot mask, `rotate_master_key` |
+| `robustness_tests` | 4 | incremental Merkle, crash + `open_recover`, torn allocation block, checkpoint |
+| `rollback_tests` | 1 | locked concurrent updates, corrupt state file is an error |
+| inline (`fuse`, `merkle`, `locked_memory`) | 22 | FUSE operations, Merkle root format, one page per locked value |
 
 ### GUI — Qt6/C++20
 
@@ -242,7 +249,7 @@ container.read_node / write_node / update_node / free_node / flush
 - [ ] **Write atomicity** — slots are rewritten in place: a crash mid-write loses that slot.
 - [x] **Global integrity** — BLAKE3 Merkle tree over all encrypted slots; root in allocation block; verified at mount (detects external slot modification/removal); incremental after mount (leaves in memory)
 - [ ] **Volume size limit** — bitmap must fit in one slot (≈ 8 GB per volume).
-- [ ] **Password zeroization** — GUI password fields are plain `String`.
+- [x] **Password zeroization** — GUI password fields cleared after use, `QString` / UTF-8 copies overwritten (best effort); transient keys zeroized in the core
 - [ ] **Async create** — random-fill + KDF blocks the UI thread.
 
 ### GUI
@@ -275,14 +282,14 @@ container.read_node / write_node / update_node / free_node / flush
 1. **Single-process mount (Unix)** — `SIGSEGV` kills the FUSE thread; dirty data lost.
 2. **Owner-only mounts** — `AllowOther` removed; other users cannot access mountpoint.
 3. **Full-file RAM loading** — entire files decrypted on `open()`. 500 MB → 500 MB RSS.
-4. **Password bytes unzeroized** — cloned as `Vec<u8>`, no explicit zeroize call.
-5. **Plaintext paths in config** — container locations visible in `~/.config/venom/`.
+4. **Password copies inside Qt** — fields and our copies are wiped, but Qt may keep internal copies (undo buffer, reallocations).
+5. **Plaintext paths in config** — container locations visible in the config directory.
 6. **`.goutputstream-*` residues** — fixed with `FOPEN_DIRECT_IO`; clean:
    `find <mp> -name '.goutputstream-*' -delete`.
 7. **Hidden volume protection not in the GUI** — `VnmContainer::open_protected` exists in the core, but the GUI can neither create a hidden volume nor mount in protected mode.
 8. **WinFSP untested on real hardware** — driver compiles, no live session validated.
 9. **Unprotected `.key` files rely on filesystem permissions** — if no passphrase is
-   set, `chmod 600` is the only protection. Use the Key Manager to add passphrase
+   set, file mode 0600 is the only protection. Use the Key Manager to add passphrase
    protection for any key that may be stored on a shared or backed-up volume.
 10. **Recipient management requires re-open** — `K_master` not kept in mount state;
     adding/removing recipients requires entering the password again.
