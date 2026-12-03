@@ -1,5 +1,6 @@
 #include "VenomCore.h"
 #include "MountWorker.h"
+#include "Secret.h"
 #include <QFile>
 #include <QMetaType>
 
@@ -25,7 +26,7 @@ void VenomCore::createContainer(const QString&     path,
     char* err = nullptr;
     VnmHandle* h = vnm_container_create(
         path.toUtf8().constData(),
-        password.toUtf8().constData(),
+        SecretUtf8(password).c_str(),
         sizeMB, cipher, kdfProfile,
         label.isEmpty() ? nullptr : label.toUtf8().constData(),
         &err
@@ -60,7 +61,7 @@ void VenomCore::mountWithPassword(const QString& vaultPath,
     char* err = nullptr;
     VnmHandle* h = vnm_container_open_password(
         vaultPath.toUtf8().constData(),
-        password.toUtf8().constData(),
+        SecretUtf8(password).c_str(),
         &err
     );
     if (!h) {
@@ -95,7 +96,7 @@ void VenomCore::mountWithKey(const QString& vaultPath,
     VnmHandle* h = vnm_container_open_key(
         vaultPath.toUtf8().constData(),
         keyPath.toUtf8().constData(),
-        keyPassphrase.toUtf8().constData(),
+        SecretUtf8(keyPassphrase).c_str(),
         &err
     );
     if (!h) {
@@ -135,7 +136,7 @@ void VenomCore::generateKey(const QString& label,
     char* err = nullptr;
     char* path = vnm_key_generate_auto(
         label.toUtf8().constData(),
-        passphrase.toUtf8().constData(),
+        SecretUtf8(passphrase).c_str(),
         sensitive, &err
     );
     if (!path) {
@@ -158,7 +159,7 @@ void VenomCore::generateKeyToDir(const QString& dir,
     char* path = vnm_key_generate_to_dir(
         dir.toUtf8().constData(),
         label.toUtf8().constData(),
-        passphrase.toUtf8().constData(),
+        SecretUtf8(passphrase).c_str(),
         sensitive, &err
     );
     if (!path) {
@@ -180,7 +181,7 @@ void VenomCore::exportPublicKey(const QString& keyPath,
     bool ok = vnm_key_export_pub(
         keyPath.toUtf8().constData(),
         destPath.toUtf8().constData(),
-        keyPassphrase.toUtf8().constData(),
+        SecretUtf8(keyPassphrase).c_str(),
         &err
     );
     if (!ok) {

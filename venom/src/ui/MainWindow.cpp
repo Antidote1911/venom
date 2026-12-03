@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "backend/Secret.h"
 #include "ui_MainWindow.h"
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -462,9 +463,11 @@ void MainWindow::onCreateContainer()
     // Ensure parent directory exists
     QDir().mkpath(QFileInfo(path).absolutePath());
 
-    const QString pw  = ui->lePassword->text();
-    const QString pw2 = ui->leConfirm->text();
-    if (pw != pw2) { QMessageBox::warning(this, {}, tr("Passphrases do not match.")); return; }
+    QString pw  = ui->lePassword->text();
+    QString pw2 = ui->leConfirm->text();
+    const bool match = (pw == pw2);
+    wipeString(pw2);
+    if (!match) { wipeString(pw); QMessageBox::warning(this, {}, tr("Passphrases do not match.")); return; }
 
     const quint8 cipher = static_cast<quint8>(ui->cbCipher->currentIndex());
     const quint8 kdf    = static_cast<quint8>(ui->cbKdf->currentIndex());
@@ -480,6 +483,7 @@ void MainWindow::onCreateContainer()
 
     m_core->createContainer(path, pw, static_cast<quint64>(ui->sbSize->value()),
                             cipher, kdf, ui->leLabel->text().trimmed(), recipientPaths);
+    wipeString(pw);
 }
 
 // ── Tab 2: Mount ──────────────────────────────────────────────────────────────
@@ -518,7 +522,10 @@ void MainWindow::onMount()
     QDir().mkpath(mp);
 
     if (ui->rbMountPassword->isChecked()) {
-        m_core->mountWithPassword(vault, mp, ui->leMountPassword->text());
+        QString pw = ui->leMountPassword->text();
+        ui->leMountPassword->clear();
+        m_core->mountWithPassword(vault, mp, pw);
+        wipeString(pw);
     } else {
         // Priority: selected key from the local store (path in UserRole), then external path
         QString kp;
@@ -531,7 +538,10 @@ void MainWindow::onMount()
             QMessageBox::warning(this, {}, tr("Select a key from the list or browse for a .key file."));
             return;
         }
-        m_core->mountWithKey(vault, mp, kp, ui->leKeyPassphrase->text());
+        QString pass = ui->leKeyPassphrase->text();
+        ui->leKeyPassphrase->clear();
+        m_core->mountWithKey(vault, mp, kp, pass);
+        wipeString(pass);
     }
 }
 
@@ -543,14 +553,16 @@ void MainWindow::onGenerateKey()
     if (label.isEmpty()) { QMessageBox::warning(this, {}, tr("Enter a label for the keypair.")); return; }
 
     const QString dest = ui->cbKeyDest->currentData().toString();
+    QString pass = ui->leGenPassphrase->text();
+    ui->leGenPassphrase->clear();
     if (dest == QStringLiteral("local") || dest.isEmpty()) {
-        m_core->generateKey(label, ui->leGenPassphrase->text(), ui->chkSensitive->isChecked());
+        m_core->generateKey(label, pass, ui->chkSensitive->isChecked());
     } else {
         // Save directly to USB drive's venom/ directory — never touches local store
-        m_core->generateKeyToDir(dest, label, ui->leGenPassphrase->text(), ui->chkSensitive->isChecked());
+        m_core->generateKeyToDir(dest, label, pass, ui->chkSensitive->isChecked());
     }
+    wipeString(pass);
     ui->leGenLabel->clear();
-    ui->leGenPassphrase->clear();
 }
 
 void MainWindow::onImportKey()
