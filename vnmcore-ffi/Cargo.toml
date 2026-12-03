@@ -7,4 +7,15 @@ edition = "2021"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-vnmcore = { path = "../vnmcore" }
+vnmcore = { path = "../vnmcore", default-features = false }
+
+[features]
+default = ["fuse"]
+fuse    = ["vnmcore/fuse"]
+winfsp-docs = ["dep:winfsp", "winfsp/docsrs"]
+
+# Windows: lets `cargo check --target x86_64-pc-windows-msvc --features
+# winfsp-docs` work off Windows (pre-generated bindings, no WinFSP SDK);
+# never for a real build.
+[target.'cfg(windows)'.dependencies]
+winfsp = { version = "0.13", optional = true }

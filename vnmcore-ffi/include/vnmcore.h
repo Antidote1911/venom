@@ -54,7 +54,8 @@ char* vnm_keys_dir(void);
  * @param path        File path for the new .vnm file (must not exist)
  * @param password    Outer passphrase; empty string = key-only container
  * @param size_mb     Total container size in megabytes
- * @param cipher      0 = ChaCha20-Poly1305, 1 = AES-256-GCM
+ * @param cipher      0 = XChaCha20-Poly1305, 1 = Deoxys-II-256,
+ *                    2 = Serpent-256-EAX, 3 = Triple
  * @param kdf_profile 0 = interactive (64 MiB), 1 = sensitive (256 MiB)
  * @param label       Human-readable label (may be NULL)
  * @param error_out   On error: caller-owned string to free with vnm_free_string
@@ -67,6 +68,25 @@ VnmHandle* vnm_container_create(
     uint8_t     cipher,
     uint8_t     kdf_profile,
     const char* label,
+    char**      error_out
+);
+
+/**
+ * Create a new container with a hidden volume inside.
+ * Same parameters as vnm_container_create, plus:
+ * @param hidden_password NULL or "" = no hidden volume
+ * @param hidden_size_mb  Size of the hidden volume (must leave room for the outer one)
+ * @return Handle on the outer volume, or NULL on error
+ */
+VnmHandle* vnm_container_create_ex(
+    const char* path,
+    const char* password,
+    uint64_t    size_mb,
+    uint8_t     cipher,
+    uint8_t     kdf_profile,
+    const char* label,
+    const char* hidden_password,
+    uint64_t    hidden_size_mb,
     char**      error_out
 );
 
@@ -89,6 +109,41 @@ VnmHandle* vnm_container_open_key(
     const char* key_path,
     const char* key_passphrase,
     char**      error_out
+);
+
+/**
+ * Open a container, all options in one call.
+ * @param password                Used when key_path is NULL
+ * @param key_path                NULL, or a .key file (then key_passphrase applies)
+ * @param protect_hidden_password NULL/"" or the hidden volume's password:
+ *                                protected mode, the outer volume cannot
+ *                                overwrite the hidden one during this session
+ * @param recover                 Repair the volume state after a crash
+ *                                (not combinable with protected mode)
+ */
+VnmHandle* vnm_container_open_ex(
+    const char* path,
+    const char* password,
+    const char* key_path,
+    const char* key_passphrase,
+    const char* protect_hidden_password,
+    bool        recover,
+    char**      error_out
+);
+
+/**
+ * Revoke access for real: new master key, data re-encrypted, only the listed
+ * recipients kept (passwords and .pub/.key files; at least one in total).
+ * CONSUMES handle (opened outer volume, not mounted), even on failure.
+ * Needs free disk space for a copy of the container.
+ */
+bool vnm_container_rotate_master_key(
+    VnmHandle*         handle,
+    const char* const* passwords,
+    size_t             n_passwords,
+    const char* const* key_paths,
+    size_t             n_keys,
+    char**             error_out
 );
 
 /** Release a container handle. */
@@ -121,8 +176,9 @@ typedef void (*VnmGoneCb)   (void* user_data);
 /**
  * Mount a container.  BLOCKS until the filesystem is unmounted.
  * Must be called from a dedicated thread (e.g. QThread).
- * Calls on_mounted when FUSE is ready, on_gone when cleanly unmounted,
- * or on_error on failure.
+ * Calls on_mounted once the volume is actually mounted, then on_gone when
+ * it is cleanly unmounted; if mounting fails, only on_error is called.
+ * Takes ownership of handle (do not free it afterwards).
  */
 void vnm_mount_blocking(
     VnmHandle*    handle,
@@ -134,8 +190,9 @@ void vnm_mount_blocking(
 );
 
 /**
- * Unmount via fusermount3 / umount.
- * @return true if the unmount command exited with success
+ * Unmount: fusermount3 / umount (Unix), or stops the WinFSP volume mounted
+ * by this process (Windows).
+ * @return true on success
  */
 bool vnm_unmount(const char* mountpoint);
 

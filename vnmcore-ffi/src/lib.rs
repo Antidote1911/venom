@@ -6,12 +6,18 @@
 //! - Handles returned by `vnm_container_*` are caller-owned → must call `vnm_container_free`.
 //! - String slices (returned as `*const c_char`) live as long as the handle.
 //! - Error strings (via `*mut *mut c_char`) must be freed with `vnm_free_string`.
+//!
+//! ## Safety contract (every `unsafe` function below)
+//! - String arguments are NULL or valid NUL-terminated UTF-8 strings that
+//!   stay valid for the duration of the call.
+//! - Handle / list arguments are NULL or pointers returned by this library
+//!   and not yet freed; `error_out` / `out` pointers are NULL or writable.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use vnmcore::{
     VnmContainer,
     container::CipherAlgorithm,
-    fs::container::{OpenCredential},
+    fs::container::{HiddenVolumeOptions, OpenCredential, Recipient},
     fp_display,
 };
 use vnmcore::crypto::key_file::{read_key_file, read_key_file_protected, read_key_public};
@@ -29,18 +35,25 @@ fn clear_error(error_out: *mut *mut c_char) {
     if !error_out.is_null() { unsafe { *error_out = std::ptr::null_mut(); } }
 }
 
-fn cstr(ptr: *const c_char) -> Option<&'static str> {
+/// # Safety
+/// `ptr` is NULL or a valid NUL-terminated string that outlives `'a`.
+unsafe fn cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() { return None; }
     unsafe { CStr::from_ptr(ptr).to_str().ok() }
 }
 
-fn cstr_or<'a>(ptr: *const c_char, default: &'a str) -> &'a str {
-    cstr(ptr).unwrap_or(default)
+/// # Safety
+/// As `cstr`.
+unsafe fn cstr_or(ptr: *const c_char, default: &str) -> &str {
+    unsafe { cstr(ptr) }.unwrap_or(default)
 }
 
 /// Free a string allocated by vnm_* functions.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn vnm_free_string(s: *mut c_char) {
     if !s.is_null() { unsafe { drop(CString::from_raw(s)); } }
 }
 
@@ -60,10 +73,25 @@ impl VnmHandle {
     }
 }
 
+fn null_with(msg: &str, error_out: *mut *mut c_char) -> *mut VnmHandle {
+    set_error(msg, error_out);
+    std::ptr::null_mut()
+}
+
+fn boxed_or_error(r: vnmcore::Result<VnmContainer>, error_out: *mut *mut c_char) -> *mut VnmHandle {
+    match r {
+        Ok(c)  => VnmHandle::boxed(c),
+        Err(e) => null_with(&e.to_string(), error_out),
+    }
+}
+
 /// Create a new container.
 /// `password` may be `""` for a key-only container.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_create(
+pub unsafe extern "C" fn vnm_container_create(
     path:        *const c_char,
     password:    *const c_char,
     size_mb:     u64,
@@ -72,10 +100,38 @@ pub extern "C" fn vnm_container_create(
     label:       *const c_char,
     error_out:   *mut *mut c_char,
 ) -> *mut VnmHandle {
+    unsafe {
+        vnm_container_create_ex(path, password, size_mb, cipher, kdf_profile, label,
+            std::ptr::null(), 0, error_out)
+    }
+}
+
+/// Create a new container, optionally with a hidden volume.
+///
+/// `hidden_password` NULL or `""`: no hidden volume.  Otherwise a hidden
+/// volume of `hidden_size_mb` MiB is created inside (same KDF profile); it
+/// must leave room for the outer volume.  The returned handle opens the
+/// outer volume.
+///
+/// # Safety
+/// See the crate-level contract.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vnm_container_create_ex(
+    path:            *const c_char,
+    password:        *const c_char,
+    size_mb:         u64,
+    cipher:          u8,
+    kdf_profile:     u8,
+    label:           *const c_char,
+    hidden_password: *const c_char,
+    hidden_size_mb:  u64,
+    error_out:       *mut *mut c_char,
+) -> *mut VnmHandle {
     clear_error(error_out);
-    let Some(path_s) = cstr(path) else { set_error("null path", error_out); return std::ptr::null_mut(); };
-    let pw_s    = cstr_or(password, "");
-    let label_s = cstr(label);
+    let Some(path_s) = cstr(path) else { return null_with("null path", error_out); };
+    let pw_s     = cstr_or(password, "");
+    let hidden_s = cstr_or(hidden_password, "");
     let alg = match cipher {
         1 => CipherAlgorithm::DeoxysII256,
         2 => CipherAlgorithm::Serpent256,
@@ -83,76 +139,186 @@ pub extern "C" fn vnm_container_create(
         _ => CipherAlgorithm::XChaCha20Poly1305,
     };
     let prof    = if kdf_profile == 1 { "sensitive" } else { "interactive" };
-    let lbl_opt = label_s.filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let lbl_opt = cstr(label).filter(|s| !s.is_empty()).map(|s| s.to_string());
 
-    match VnmContainer::create(path_s, pw_s.as_bytes(), size_mb * 1024 * 1024, alg, prof, lbl_opt, None) {
-        Ok(c)  => VnmHandle::boxed(c),
-        Err(e) => { set_error(&e.to_string(), error_out); std::ptr::null_mut() }
-    }
+    let (Some(size), Some(hidden_size)) = (size_mb.checked_mul(1 << 20), hidden_size_mb.checked_mul(1 << 20)) else {
+        return null_with("container size too large", error_out);
+    };
+    let hidden = (!hidden_s.is_empty()).then_some(HiddenVolumeOptions {
+        password: hidden_s.as_bytes(), size_bytes: hidden_size, label: None, kdf_profile: prof,
+    });
+    boxed_or_error(VnmContainer::create(path_s, pw_s.as_bytes(), size, alg, prof, lbl_opt, hidden), error_out)
 }
 
 /// Open with password.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_open_password(
+pub unsafe extern "C" fn vnm_container_open_password(
     path: *const c_char, password: *const c_char, error_out: *mut *mut c_char,
 ) -> *mut VnmHandle {
-    clear_error(error_out);
-    let Some(p) = cstr(path) else { set_error("null path", error_out); return std::ptr::null_mut(); };
-    let pw = cstr_or(password, "");
-    match VnmContainer::open(p, OpenCredential::Password(pw.as_bytes())) {
-        Ok(c)  => VnmHandle::boxed(c),
-        Err(e) => { set_error(&e.to_string(), error_out); std::ptr::null_mut() }
-    }
+    unsafe { vnm_container_open_ex(path, password, std::ptr::null(), std::ptr::null(), std::ptr::null(), false, error_out) }
 }
 
 /// Open with a hybrid private key (.key file).
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_open_key(
+pub unsafe extern "C" fn vnm_container_open_key(
     path: *const c_char, key_path: *const c_char, key_passphrase: *const c_char,
     error_out: *mut *mut c_char,
 ) -> *mut VnmHandle {
+    if key_path.is_null() { return null_with("null key_path", error_out); }
+    unsafe { vnm_container_open_ex(path, std::ptr::null(), key_path, key_passphrase, std::ptr::null(), false, error_out) }
+}
+
+/// Open a container: all options in one call.
+///
+/// - Credential: `key_path` non-NULL → that `.key` file (with
+///   `key_passphrase` if it is protected); otherwise `password`.
+/// - `protect_hidden_password` non-NULL and non-empty: protected mode — opens
+///   the outer volume while keeping the hidden volume's slots out of reach.
+///   Fails if the hidden password is wrong or the hidden volume is already
+///   damaged.
+/// - `recover`: repair the volume state after a crash (rebuilt from the
+///   directory tree).  Not combinable with protected mode.
+///
+/// # Safety
+/// See the crate-level contract.
+#[no_mangle]
+pub unsafe extern "C" fn vnm_container_open_ex(
+    path:                    *const c_char,
+    password:                *const c_char,
+    key_path:                *const c_char,
+    key_passphrase:          *const c_char,
+    protect_hidden_password: *const c_char,
+    recover:                 bool,
+    error_out:               *mut *mut c_char,
+) -> *mut VnmHandle {
     clear_error(error_out);
-    let Some(p)  = cstr(path)     else { set_error("null path", error_out); return std::ptr::null_mut(); };
-    let Some(kp) = cstr(key_path) else { set_error("null key_path", error_out); return std::ptr::null_mut(); };
-    let passphrase = cstr_or(key_passphrase, "");
+    let Some(p) = cstr(path) else { return null_with("null path", error_out); };
+    let protect = cstr_or(protect_hidden_password, "");
+    if recover && !protect.is_empty() {
+        return null_with("repair and protected mode cannot be combined", error_out);
+    }
 
-    let kf = if passphrase.is_empty() {
-        read_key_file(std::path::Path::new(kp))
-    } else {
-        read_key_file_protected(std::path::Path::new(kp), passphrase.as_bytes())
-    };
-
-    match kf {
-        Err(e) => { set_error(&e.to_string(), error_out); std::ptr::null_mut() }
-        Ok(kf) => match VnmContainer::open(p, OpenCredential::PrivateKey(&kf.key)) {
-            Ok(c)  => VnmHandle::boxed(c),
-            Err(e) => { set_error(&e.to_string(), error_out); std::ptr::null_mut() }
+    let key = match cstr(key_path) {
+        None => None,
+        Some(kp) => {
+            let passphrase = cstr_or(key_passphrase, "");
+            let kf = if passphrase.is_empty() {
+                read_key_file(std::path::Path::new(kp))
+            } else {
+                read_key_file_protected(std::path::Path::new(kp), passphrase.as_bytes())
+            };
+            match kf {
+                Ok(kf) => Some(kf),
+                Err(e) => return null_with(&e.to_string(), error_out),
+            }
         }
+    };
+    let cred = match &key {
+        Some(kf) => OpenCredential::PrivateKey(&kf.key),
+        None     => OpenCredential::Password(cstr_or(password, "").as_bytes()),
+    };
+    let r = if !protect.is_empty() {
+        VnmContainer::open_protected(p, cred, protect.as_bytes())
+    } else if recover {
+        VnmContainer::open_recover(p, cred)
+    } else {
+        VnmContainer::open(p, cred)
+    };
+    boxed_or_error(r, error_out)
+}
+
+/// Revoke access for real: new master key, data re-encrypted, and only the
+/// listed recipients kept (`passwords[0..n_passwords]`, and the public keys
+/// of the `.pub` / `.key` files `key_paths[0..n_keys]`).  At least one.
+///
+/// Consumes `handle` (an opened outer volume, not mounted): do NOT call
+/// `vnm_container_free` afterwards, whatever the result.  Needs free disk
+/// space for a copy of the container.
+///
+/// # Safety
+/// See the crate-level contract; the arrays hold `n_*` valid strings.
+#[no_mangle]
+pub unsafe extern "C" fn vnm_container_rotate_master_key(
+    handle:      *mut VnmHandle,
+    passwords:   *const *const c_char,
+    n_passwords: usize,
+    key_paths:   *const *const c_char,
+    n_keys:      usize,
+    error_out:   *mut *mut c_char,
+) -> bool {
+    clear_error(error_out);
+    if handle.is_null() { set_error("null handle", error_out); return false; }
+    let owned = unsafe { Box::from_raw(handle) };
+    let strings = |arr: *const *const c_char, n: usize| -> Option<Vec<&str>> {
+        if n == 0 { return Some(vec![]); }
+        if arr.is_null() { return None; }
+        unsafe { std::slice::from_raw_parts(arr, n) }.iter().map(|&p| unsafe { cstr(p) }).collect()
+    };
+    let (Some(pws), Some(kps)) = (strings(passwords, n_passwords), strings(key_paths, n_keys)) else {
+        set_error("invalid recipient list", error_out);
+        return false;
+    };
+    let mut keys = Vec::with_capacity(kps.len());
+    for kp in kps {
+        match public_key_of(std::path::Path::new(kp)) {
+            Ok(k)  => keys.push(k),
+            Err(e) => { set_error(&format!("{kp}: {e}"), error_out); return false; }
+        }
+    }
+    let mut keep: Vec<Recipient> = pws.iter().map(|p| Recipient::Password(p.as_bytes())).collect();
+    keep.extend(keys.iter().map(Recipient::PublicKey));
+    match owned.container.rotate_master_key(&keep) {
+        Ok(())  => true,
+        Err(e)  => { set_error(&e.to_string(), error_out); false }
     }
 }
 
+/// Public key from a `.pub` file or the public part of a `.key` file.
+fn public_key_of(path: &std::path::Path) -> vnmcore::Result<vnmcore::crypto::hybrid_kem::HybridPublicKey> {
+    match vnmcore::read_pub_file(path) {
+        Ok(d)  => Ok(d.public),
+        Err(_) => read_key_public(path).map(|d| d.public),
+    }
+}
+
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_free(h: *mut VnmHandle) {
+pub unsafe extern "C" fn vnm_container_free(h: *mut VnmHandle) {
     if !h.is_null() { unsafe { drop(Box::from_raw(h)); } }
 }
 
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_get_label(h: *const VnmHandle) -> *const c_char {
+pub unsafe extern "C" fn vnm_container_get_label(h: *const VnmHandle) -> *const c_char {
     if h.is_null() { return std::ptr::null(); }
     unsafe { (*h).label_c.as_ptr() }
 }
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_get_cipher(h: *const VnmHandle) -> *const c_char {
+pub unsafe extern "C" fn vnm_container_get_cipher(h: *const VnmHandle) -> *const c_char {
     if h.is_null() { return std::ptr::null(); }
     unsafe { (*h).cipher_c.as_ptr() }
 }
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_get_created_at(h: *const VnmHandle) -> u64 {
+pub unsafe extern "C" fn vnm_container_get_created_at(h: *const VnmHandle) -> u64 {
     if h.is_null() { return 0; }
     unsafe { (*h).container.created_at }
 }
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_get_is_hidden(h: *const VnmHandle) -> bool {
+pub unsafe extern "C" fn vnm_container_get_is_hidden(h: *const VnmHandle) -> bool {
     if h.is_null() { return false; }
     unsafe { (*h).container.is_hidden }
 }
@@ -165,11 +331,18 @@ pub type VnmGoneCb    = extern "C" fn(*mut c_void);
 
 /// Mount a container — BLOCKS until unmounted. Run from a dedicated thread.
 ///
+/// `on_mounted` is called once the volume is actually mounted; if mounting
+/// fails, `on_error` is called instead (and neither `on_mounted` nor
+/// `on_gone`).  `on_gone` is called after a normal unmount.
+///
 /// # Ownership
 /// This function takes ownership of `handle` — the caller must NOT call
 /// `vnm_container_free` after this returns.  The handle is freed internally.
+///
+/// # Safety
+/// See the crate-level contract; `user_data` is passed back as is.
 #[no_mangle]
-pub extern "C" fn vnm_mount_blocking(
+pub unsafe extern "C" fn vnm_mount_blocking(
     handle:     *mut VnmHandle,
     mountpoint: *const c_char,
     on_mounted: Option<VnmMountedCb>,
@@ -177,47 +350,46 @@ pub extern "C" fn vnm_mount_blocking(
     on_gone:    Option<VnmGoneCb>,
     user_data:  *mut c_void,
 ) {
-    if handle.is_null() || mountpoint.is_null() { return; }
-    let mp = match unsafe { CStr::from_ptr(mountpoint) }.to_str() {
-        Ok(s) => s.to_string(), Err(_) => return,
-    };
-
+    if handle.is_null() { return; }
     // Consume the Box — this is the single owner from here on.
     let owned = unsafe { Box::from_raw(handle) };
-
-    // Signal "mounted" before blocking.
-    if let Some(cb) = on_mounted {
-        cb(owned.label_c.as_ptr(), owned.cipher_c.as_ptr(),
-           owned.container.created_at, owned.container.is_hidden, user_data);
-    }
-
-    // Destructure to move the container into an Arc without copying.
-    // label_c / cipher_c are dropped here (end of their scope).
-    let VnmHandle { container, .. } = *owned;
-
-    #[cfg(target_family = "unix")]
-    {
-        use vnmcore::fs::fuse::driver;
-        let container = std::sync::Arc::new(container);
-        match driver::mount(container, &mp) {
-            Ok(_)  => { if let Some(cb) = on_gone  { cb(user_data); } }
-            Err(e) => {
-                let msg = CString::new(format!("FUSE: {e}")).unwrap_or_default();
-                if let Some(cb) = on_error { cb(msg.as_ptr(), user_data); }
-            }
-        }
-    }
-    #[cfg(not(target_family = "unix"))]
-    {
-        let msg = CString::new("FUSE not supported on this platform").unwrap_or_default();
+    let report = |msg: String| {
+        let msg = CString::new(msg).unwrap_or_default();
         if let Some(cb) = on_error { cb(msg.as_ptr(), user_data); }
+    };
+    let Some(mp) = (unsafe { cstr(mountpoint) }) else { report("invalid mountpoint".into()); return; };
+    let VnmHandle { container, label_c, cipher_c } = *owned;
+    let (created_at, is_hidden) = (container.created_at, container.is_hidden);
+    let mounted = || {
+        if let Some(cb) = on_mounted {
+            cb(label_c.as_ptr(), cipher_c.as_ptr(), created_at, is_hidden, user_data);
+        }
+    };
+    let container = std::sync::Arc::new(container);
+
+    #[cfg(all(target_family = "unix", feature = "fuse"))]
+    let result = vnmcore::fs::fuse::driver::mount_with(container, mp, mounted);
+    #[cfg(target_os = "windows")]
+    let result = vnmcore::fs::winfsp::mount_with(container, mp, mounted);
+    #[cfg(not(any(all(target_family = "unix", feature = "fuse"), target_os = "windows")))]
+    let result: vnmcore::Result<()> = {
+        let _ = (container, mp, mounted);
+        Err(vnmcore::VnmError::InvalidFormat("mounting not supported on this platform".into()))
+    };
+
+    match result {
+        Ok(())  => { if let Some(cb) = on_gone { cb(user_data); } }
+        Err(e)  => report(format!("mount: {e}")),
     }
 }
 
-/// Unmount (calls fusermount3 / umount). Returns true on success.
+/// Unmount. Returns true on success.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_unmount(mountpoint: *const c_char) -> bool {
-    let Some(mp) = cstr(mountpoint) else { return false; };
+pub unsafe extern "C" fn vnm_unmount(mountpoint: *const c_char) -> bool {
+    let Some(mp) = (unsafe { cstr(mountpoint) }) else { return false; };
     #[cfg(all(target_family = "unix", not(target_os = "macos")))]
     {
         if std::process::Command::new("fusermount3").args(["-u", mp])
@@ -228,15 +400,18 @@ pub extern "C" fn vnm_unmount(mountpoint: *const c_char) -> bool {
     #[cfg(target_os = "macos")]
     { std::process::Command::new("umount").arg(mp).status().map(|s| s.success()).unwrap_or(false) }
     #[cfg(target_os = "windows")]
-    { let _ = mp; false }
+    { vnmcore::fs::winfsp::unmount(mp) }
 }
 
 // ── Recipient management ──────────────────────────────────────────────────────
 
 /// Add a hybrid key recipient using a .pub or .key file.
 /// Accepts both public-only (.pub) and full keypair (.key) files.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_container_add_key_recipient(
+pub unsafe extern "C" fn vnm_container_add_key_recipient(
     handle: *const VnmHandle, key_path: *const c_char, error_out: *mut *mut c_char,
 ) -> bool {
     clear_error(error_out);
@@ -245,13 +420,9 @@ pub extern "C" fn vnm_container_add_key_recipient(
     let path = std::path::Path::new(kp);
 
     // Try .pub first, then fall back to reading the public part of a .key file.
-    let public_key = if let Ok(d) = vnmcore::read_pub_file(path) {
-        d.public
-    } else {
-        match read_key_public(path) {
-            Ok(d)  => d.public,
-            Err(e) => { set_error(&e.to_string(), error_out); return false; }
-        }
+    let public_key = match public_key_of(path) {
+        Ok(k)  => k,
+        Err(e) => { set_error(&e.to_string(), error_out); return false; }
     };
 
     match unsafe { (*handle).container.add_key_recipient(&public_key) } {
@@ -263,8 +434,11 @@ pub extern "C" fn vnm_container_add_key_recipient(
 // ── Key management ────────────────────────────────────────────────────────────
 
 /// Generate a new hybrid keypair.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_key_generate(
+pub unsafe extern "C" fn vnm_key_generate(
     key_path: *const c_char, label: *const c_char,
     passphrase: *const c_char, kdf_sensitive: bool,
     error_out: *mut *mut c_char,
@@ -289,8 +463,11 @@ pub extern "C" fn vnm_key_generate(
 /// Generate a keypair into an explicit directory (e.g. a USB drive).
 /// Saves to `<dir>/<fingerprint_hex>.key`. Creates the directory if absent.
 /// Returns the saved path (free with `vnm_free_string`), or NULL on error.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_key_generate_to_dir(
+pub unsafe extern "C" fn vnm_key_generate_to_dir(
     dir:           *const c_char,
     label:         *const c_char,
     passphrase:    *const c_char,
@@ -338,8 +515,11 @@ pub extern "C" fn vnm_keys_dir() -> *mut c_char {
 /// `<config>/keys/<fingerprint_hex>.key` (see `vnmcore::paths::config_dir`).
 /// Returns the saved path as a heap-allocated C string (free with `vnm_free_string`),
 /// or NULL on error (error set in `error_out`).
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_key_generate_auto(
+pub unsafe extern "C" fn vnm_key_generate_auto(
     label:         *const c_char,
     passphrase:    *const c_char,
     kdf_sensitive: bool,
@@ -381,8 +561,11 @@ pub extern "C" fn vnm_key_generate_auto(
 }
 
 /// Export the public portion of a .key as a .pub file.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_key_export_pub(
+pub unsafe extern "C" fn vnm_key_export_pub(
     key_path: *const c_char, pub_path: *const c_char, _key_passphrase: *const c_char,
     error_out: *mut *mut c_char,
 ) -> bool {
@@ -446,23 +629,29 @@ pub extern "C" fn vnm_keylist_load() -> *mut VnmKeyList {
             }
         }
     }
-    v.sort_by(|a, b| b.3.cmp(&a.3));
+    v.sort_by_key(|e| std::cmp::Reverse(e.3));
     Box::into_raw(Box::new(VnmKeyList { entries: v }))
 }
 
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_keylist_free(list: *mut VnmKeyList) {
+pub unsafe extern "C" fn vnm_keylist_free(list: *mut VnmKeyList) {
     if !list.is_null() { unsafe { drop(Box::from_raw(list)); } }
 }
 
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_keylist_count(list: *const VnmKeyList) -> usize {
+pub unsafe extern "C" fn vnm_keylist_count(list: *const VnmKeyList) -> usize {
     if list.is_null() { return 0; }
     unsafe { (*list).entries.len() }
 }
 
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_keylist_get(list: *const VnmKeyList, i: usize, out: *mut VnmKeyInfo) -> bool {
+pub unsafe extern "C" fn vnm_keylist_get(list: *const VnmKeyList, i: usize, out: *mut VnmKeyInfo) -> bool {
     if list.is_null() || out.is_null() { return false; }
     let entries = unsafe { &(*list).entries };
     if i >= entries.len() { return false; }
@@ -479,8 +668,11 @@ pub extern "C" fn vnm_keylist_get(list: *const VnmKeyList, i: usize, out: *mut V
 
 /// Read public metadata from a .key or .pub file (no passphrase needed).
 /// Returns false if the file cannot be read or is not a valid Venom key file.
+///
+/// # Safety
+/// See the crate-level contract.
 #[no_mangle]
-pub extern "C" fn vnm_key_read_info(
+pub unsafe extern "C" fn vnm_key_read_info(
     key_path: *const c_char,
     info_out:  *mut VnmKeyInfo,
 ) -> bool {
