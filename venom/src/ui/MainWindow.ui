@@ -652,7 +652,7 @@
             <item>
              <widget class="QListWidget" name="listKeys">
               <property name="toolTip">
-               <string>Keypairs stored in ~/.config/venom/keys/</string>
+               <string>Keypairs stored in the local key store</string>
               </property>
               <property name="alternatingRowColors">
                <bool>true</bool>

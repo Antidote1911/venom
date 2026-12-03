@@ -213,3 +213,11 @@ QList<KeyEntry> VenomCore::localKeys() const {
 }
 
 } // namespace Venom
+
+QString Venom::VenomCore::keysDir()
+{
+    char* dir = vnm_keys_dir();
+    const QString out = QString::fromUtf8(dir);
+    vnm_free_string(dir);
+    return out;
+}

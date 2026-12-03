@@ -12,8 +12,16 @@
 //!
 //! ## State file
 //!
-//! `~/.config/venom/rollback.json`  — JSON object mapping container_id (hex)
-//! to the last-seen generation number.
+//! `<config>/rollback.json` (see `paths::config_dir`, usually
+//! `~/.config/venom/`) — JSON object mapping container_id (hex) to the
+//! last-seen generation number.
+//!
+//! Updates are read-modify-write under an exclusive lock on
+//! `rollback.json.lock`, written to a temporary file and renamed: two
+//! processes updating different containers do not lose each other's entries,
+//! and a crash never leaves a half-written file.  A file that exists but
+//! cannot be read or parsed is an error (`RollbackStateUnreadable`), not an
+//! empty state: silently starting over would disable the protection.
 //!
 //! Deleting this file or a specific entry is the "force mount" escape hatch
 //! for legitimate restore scenarios.
@@ -26,7 +34,8 @@
 //!   remains readable but the baseline is not updated.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::{Result, VnmError};
 
@@ -36,14 +45,12 @@ pub struct RollbackState {
 }
 
 impl RollbackState {
-    /// Load (or initialise) the local rollback state from disk.
-    pub fn load() -> Self {
+    /// Load the local rollback state.  A missing file is an empty state; an
+    /// unreadable or corrupt one is an error.
+    pub fn load() -> Result<Self> {
         let path = state_path();
-        let entries = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Self { path, entries }
+        let entries = read_entries(&path)?;
+        Ok(Self { path, entries })
     }
 
     /// Check whether `current_gen` is consistent with the stored baseline.
@@ -72,8 +79,7 @@ impl RollbackState {
     /// Update the stored generation and persist to disk.
     pub fn update(&mut self, container_id: &[u8; 16], gen: u64) -> Result<()> {
         let key = hex::encode(container_id);
-        self.entries.insert(key, gen);
-        self.persist()
+        self.modify(|e| { e.insert(key, gen); })
     }
 
     /// Remove the baseline for this container.
@@ -82,24 +88,43 @@ impl RollbackState {
     /// triggering a rollback error on the next open.
     pub fn reset(&mut self, container_id: &[u8; 16]) -> Result<()> {
         let key = hex::encode(container_id);
-        self.entries.remove(&key);
-        self.persist()
+        self.modify(|e| { e.remove(&key); })
     }
 
-    fn persist(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(VnmError::Io)?;
-        }
-        let json = serde_json::to_string_pretty(&self.entries)
+    /// Locked read-modify-write of the state file.
+    fn modify(&mut self, f: impl FnOnce(&mut HashMap<String, u64>)) -> Result<()> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(self.path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut entries = read_entries(&self.path)?; // latest state, under the lock
+        f(&mut entries);
+        let json = serde_json::to_string_pretty(&entries)
             .map_err(|e| VnmError::Serialization(e.to_string()))?;
-        std::fs::write(&self.path, json).map_err(VnmError::Io)
+        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if written.is_err() { let _ = std::fs::remove_file(&tmp); }
+        written?;
+        self.entries = entries;
+        Ok(()) // lock released when `lock` is dropped
+    }
+}
+
+fn read_entries(path: &Path) -> Result<HashMap<String, u64>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| VnmError::RollbackStateUnreadable(
+            format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(VnmError::RollbackStateUnreadable(format!("{}: {e}", path.display()))),
     }
 }
 
 fn state_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
-        .join(".config")
-        .join("venom")
-        .join("rollback.json")
+    crate::paths::config_dir().join("rollback.json")
 }

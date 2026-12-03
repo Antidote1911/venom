@@ -230,7 +230,7 @@ impl VnmContainer {
         outer_store.save_free_list()?;
 
         // Establish rollback baseline for new container (generation = 0 after first save_free_list)
-        RollbackState::load().update(&outer_container_id, outer_store.current_generation())?;
+        RollbackState::load()?.update(&outer_container_id, outer_store.current_generation())?;
 
         Ok(VnmContainer {
             store:        outer_store,
@@ -384,7 +384,7 @@ impl VnmContainer {
         match loaded {
             Ok(()) => {
                 if self.container_id != [0u8; 16] {
-                    RollbackState::load().check(&self.container_id, self.store.current_generation())?;
+                    RollbackState::load()?.check(&self.container_id, self.store.current_generation())?;
                 }
             }
             Err(VnmError::AllocationBlockCorrupted | VnmError::MerkleIntegrityFailure) if recover => {
@@ -400,7 +400,7 @@ impl VnmContainer {
     fn rebuild_allocation(&self) -> Result<()> {
         let mut used = std::collections::HashSet::new();
         self.collect_used(self.root_slot, &mut used);
-        let generation = RollbackState::load().last_generation(&self.container_id).unwrap_or(0)
+        let generation = RollbackState::load()?.last_generation(&self.container_id).unwrap_or(0)
             .max(self.store.current_generation());
         self.store.recover_allocation(&used, generation)?;
         self.flush()
@@ -555,7 +555,7 @@ impl VnmContainer {
         // Only now: before the rename the old file (older generation) must
         // still be accepted.
         if container_id != [0u8; 16] {
-            RollbackState::load().update(&container_id, new_gen)?;
+            RollbackState::load()?.update(&container_id, new_gen)?;
         }
         Ok(())
     }
@@ -741,7 +741,7 @@ impl VnmContainer {
         if durable { self.store.sync()?; }
         // Persist updated generation to anti-rollback state (no-op for legacy containers)
         if self.container_id != [0u8; 16] {
-            RollbackState::load().update(&self.container_id, self.store.current_generation())?;
+            RollbackState::load()?.update(&self.container_id, self.store.current_generation())?;
         }
         Ok(())
     }
@@ -752,7 +752,7 @@ impl VnmContainer {
     /// accepts the restored (lower) generation without raising an error.
     pub fn reset_rollback_state(&self) -> Result<()> {
         if self.container_id == [0u8; 16] { return Ok(()); }
-        RollbackState::load().reset(&self.container_id)
+        RollbackState::load()?.reset(&self.container_id)
     }
 }
 

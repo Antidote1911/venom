@@ -43,6 +43,10 @@ typedef struct {
 /** Free a string returned by any vnm_* function via error_out. */
 void vnm_free_string(char* s);
 
+/** Directory of the local key store, with a trailing separator
+ *  (free with vnm_free_string). */
+char* vnm_keys_dir(void);
+
 /* ── Container lifecycle ─────────────────────────────────────────────────────── */
 
 /**

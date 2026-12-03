@@ -75,7 +75,10 @@ public:
 
     // ── Key management ────────────────────────────────────────────────────────
 
-    /** Generate keypair and save automatically to ~/.config/venom/keys/. */
+    /** Directory of the local key store, with a trailing separator. */
+    static QString keysDir();
+
+    /** Generate keypair and save automatically to keysDir(). */
     void generateKey(const QString& label,
                      const QString& passphrase,
                      bool           sensitiveProfile);

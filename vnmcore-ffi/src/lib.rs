@@ -325,8 +325,17 @@ pub extern "C" fn vnm_key_generate_to_dir(
     }
 }
 
+/// Directory of the local key store, with a trailing separator.
+/// Free with `vnm_free_string`.
+#[no_mangle]
+pub extern "C" fn vnm_keys_dir() -> *mut c_char {
+    let mut dir = vnmcore::paths::keys_dir().to_string_lossy().into_owned();
+    dir.push(std::path::MAIN_SEPARATOR);
+    CString::new(dir).unwrap_or_default().into_raw()
+}
+
 /// Generate a new hybrid keypair and save it automatically to
-/// `~/$XDG_CONFIG_HOME/venom/keys/<fingerprint_hex>.key`.
+/// `<config>/keys/<fingerprint_hex>.key` (see `vnmcore::paths::config_dir`).
 /// Returns the saved path as a heap-allocated C string (free with `vnm_free_string`),
 /// or NULL on error (error set in `error_out`).
 #[no_mangle]
@@ -341,9 +350,7 @@ pub extern "C" fn vnm_key_generate_auto(
     let pw      = cstr_or(passphrase, "");
     let profile = if kdf_sensitive { 1u8 } else { 0u8 };
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let keys_dir = std::path::PathBuf::from(home)
-        .join(".config").join("venom").join("keys");
+    let keys_dir = vnmcore::paths::keys_dir();
     if let Err(e) = std::fs::create_dir_all(&keys_dir) {
         set_error(&e.to_string(), error_out);
         return std::ptr::null_mut();
@@ -418,8 +425,7 @@ pub struct VnmKeyList {
 
 #[no_mangle]
 pub extern "C" fn vnm_keylist_load() -> *mut VnmKeyList {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir  = std::path::PathBuf::from(home).join(".config").join("venom").join("keys");
+    let dir  = vnmcore::paths::keys_dir();
     let mut v = vec![];
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for item in rd.flatten() {

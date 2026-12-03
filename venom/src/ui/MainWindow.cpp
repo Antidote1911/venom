@@ -320,7 +320,7 @@ void MainWindow::refreshMountKeyList()
 {
     m_keys = m_core->localKeys();
     ui->listMountKeys->clear();
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
+    const QString storeDir = VenomCore::keysDir();
 
     // ── Local private keys ────────────────────────────────────────────────────
     bool hasLocal = false;
@@ -331,7 +331,7 @@ void MainWindow::refreshMountKeyList()
             hasLocal = true;
         }
         auto* item = new QListWidgetItem(keyDisplayText(k));
-        item->setData(Qt::UserRole, home + QStringLiteral("/.config/venom/keys/") + k.filename);
+        item->setData(Qt::UserRole, storeDir + k.filename);
         ui->listMountKeys->addItem(item);
     }
 
@@ -374,7 +374,7 @@ void MainWindow::refreshKeyDestCombo()
 {
     ui->cbKeyDest->clear();
     ui->cbKeyDest->addItem(
-        QStringLiteral("Local store (~/.config/venom/keys/)"),
+        tr("Local store (%1)").arg(VenomCore::keysDir()),
         QStringLiteral("local"));
 
     for (const QStorageInfo& vol : QStorageInfo::mountedVolumes()) {
@@ -420,8 +420,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 
     if (event->type() == QEvent::Drop) {
         auto* e = static_cast<QDropEvent*>(event);
-        const QString storeDir = QString::fromLocal8Bit(qgetenv("HOME"))
-                                 + QStringLiteral("/.config/venom/keys/");
+        const QString storeDir = VenomCore::keysDir();
         QDir().mkpath(storeDir);
         bool imported = false;
         for (const QUrl& url : e->mimeData()->urls()) {
@@ -471,12 +470,12 @@ void MainWindow::onCreateContainer()
     const quint8 kdf    = static_cast<quint8>(ui->cbKdf->currentIndex());
 
     // Collect selected key recipients
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
+    const QString storeDir = VenomCore::keysDir();
     QStringList recipientPaths;
     for (auto* item : ui->listCreateKeys->selectedItems()) {
         const int row = ui->listCreateKeys->row(item);
         if (row >= 0 && row < m_keys.size())
-            recipientPaths << home + QStringLiteral("/.config/venom/keys/") + m_keys.at(row).filename;
+            recipientPaths << storeDir + m_keys.at(row).filename;
     }
 
     m_core->createContainer(path, pw, static_cast<quint64>(ui->sbSize->value()),
@@ -561,8 +560,7 @@ void MainWindow::onImportKey()
         tr("Venom keys (*.key *.pub);;Keypair (*.key);;Public key (*.pub);;All files (*)"));
     if (src.isEmpty()) return;
 
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
-    const QString storeDir = home + QStringLiteral("/.config/venom/keys/");
+    const QString storeDir = VenomCore::keysDir();
     const QString dest = storeDir + QFileInfo(src).fileName();
 
     // Create the store directory if it doesn't exist yet
@@ -600,8 +598,7 @@ void MainWindow::onExportPub()
     if (dest.isEmpty()) return;
 
     const QString dp   = dest.endsWith(QLatin1String(".pub")) ? dest : dest + QLatin1String(".pub");
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
-    const QString src  = home + QStringLiteral("/.config/venom/keys/") + k.filename;
+    const QString src  = VenomCore::keysDir() + k.filename;
 
     if (k.isPubOnly) {
         // Already a public-only file — just copy it to the destination
@@ -625,8 +622,7 @@ void MainWindow::onDeleteKey()
             tr("Delete %1 ‘%2’?\nThis cannot be undone.").arg(what, k.label),
             QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
 
-    const QString home = QString::fromLocal8Bit(qgetenv("HOME"));
-    QFile::remove(home + QStringLiteral("/.config/venom/keys/") + k.filename);
+    QFile::remove(VenomCore::keysDir() + k.filename);
     refreshKeyList();
 }
 
