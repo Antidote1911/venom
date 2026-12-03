@@ -238,8 +238,9 @@ container.read_node / write_node / update_node / free_node / flush
 
 - [ ] **Recipient management requires password re-entry** — `K_master` is not kept
   in mount state; adding/removing recipients requires re-opening the container.
-- [ ] **Write atomicity** — crash during slot replacement can corrupt a file.
-- [x] **Global integrity** — BLAKE3 Merkle tree over all encrypted slots; root in allocation block; verified at mount (detects external slot modification/removal)
+- [x] **Crash consistency** — volume state checkpointed on file close (≤ every 2 s), durable on `fsync`/unmount; inconsistent volumes are refused, `open_recover` repairs them from the directory tree
+- [ ] **Write atomicity** — slots are rewritten in place: a crash mid-write loses that slot.
+- [x] **Global integrity** — BLAKE3 Merkle tree over all encrypted slots; root in allocation block; verified at mount (detects external slot modification/removal); incremental after mount (leaves in memory)
 - [ ] **Volume size limit** — bitmap must fit in one slot (≈ 8 GB per volume).
 - [ ] **Password zeroization** — GUI password fields are plain `String`.
 - [ ] **Async create** — random-fill + KDF blocks the UI thread.

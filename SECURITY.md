@@ -41,7 +41,7 @@ to `master`. There are no backport branches.
 | Password slot protection | **Always Triple** — `K_master` in password slots is wrapped with Triple regardless of the container's data cipher |
 | Per-slot key isolation | `slot_key = BLAKE3_derive_key("venom:slot:v1", K_master‖slot_index)` — cipher-level compromise of one slot does not expose K_master or other slot keys |
 | Slot integrity | 128-bit AEAD tag per slot (or 48 B for Triple); slot_index in both derived key and AAD (two independent binding layers) |
-| Global integrity | BLAKE3 Merkle tree over all encrypted slots; root stored in allocation block; verified at mount time — detects external slot modification or removal |
+| Global integrity | BLAKE3 Merkle tree over all encrypted slots; root stored in allocation block; verified at mount time (one read of every used slot) — detects external slot modification, removal, or an old copy of a slot put back. Updated incrementally afterwards, without reading the disk |
 | Cipher anonymity | Byte 64 of the header is always `0`; the real cipher is discovered blindly via AEAD probing (all 4 ciphers tried) during open. An observer without the password cannot determine which cipher a container uses. |
 
 Every slot is independently authenticated. Bit-flip attacks and slot-swap
@@ -143,10 +143,10 @@ returned to the free list. Deleted files leave no recoverable ciphertext.
 | Limitation | Impact |
 |------------|--------|
 | Hidden volume: single password only | The hidden volume does not support ML-KEM key recipients or multiple passwords. |
-| No `fsck` tool | Orphaned slots (from a crash during write-through) are not reclaimed automatically. |
+| Recovery is manual | After a crash the normal open refuses an inconsistent volume; `VnmContainer::open_recover` repairs it (rebuilds the allocation from the tree, frees orphaned slots) but accepts the on-disk content as is. Not exposed in the GUI yet. |
 | Custom filesystem format | A forensic examiner with the key can identify the Venom VaultNode format. Standard filesystems (FAT, ext4) inside the container would offer stronger format deniability. |
 | Chunk 0 not written until `close()` | A crash before `close()` may leave write-through chunks on disk that are not referenced in the head slot index. |
-| Write atomicity | Crash during slot replacement can corrupt a file. |
+| Write atomicity | Slots are rewritten in place: a crash in the middle of a slot write leaves that slot unreadable (the AEAD fails). The volume state is checkpointed on file close (at most every 2 s) and made durable on `fsync` and unmount. |
 
 ---
 

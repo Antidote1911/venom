@@ -695,14 +695,33 @@ close() / flush()    chunks dirty ✓      cache vidé
 | Données visibles dans l'index | uniquement après `close()` (slot tête mis à jour) |
 | Perte en cas de crash avant `close()` | chunks écrits par write-through sont sur disque ; chunk 0 et l'index tête sont perdus |
 
-### 9.3 Atomicité
+### 9.3 État du volume et plantages
+
+Le bloc d'allocation (bitmap, génération, racine Merkle) est le point de
+validation du volume. Il est écrit :
+
+| Moment | Écriture | `fsync` |
+|--------|----------|---------|
+| Fermeture d'un fichier, au plus toutes les 2 s (`checkpoint`) | oui | non |
+| `fsync(2)` sur un fichier | oui | avant et après |
+| Démontage | oui | avant et après |
+
+La racine Merkle est recalculée à partir des feuilles gardées en mémoire
+(chaque écriture met à jour la feuille de son slot) : aucune relecture du
+disque après le montage. Le montage, lui, relit et hache chaque slot utilisé
+une fois pour vérifier la racine stockée.
+
+Après un plantage, l'ouverture normale refuse un volume incohérent :
+`AllocationBlockCorrupted` (bloc d'allocation déchiré) ou
+`MerkleIntegrityFailure` (écritures après le dernier point de validation).
+`VnmContainer::open_recover` répare : il parcourt l'arborescence depuis la
+racine, garde tous les slots atteignables, libère les autres (y compris les
+chunks orphelins d'un write-through interrompu), recalcule la racine Merkle et
+réécrit l'état. Cette ouverture accepte le volume tel qu'il est sur disque :
+elle ne doit servir qu'après un plantage.
 
 Le slot tête (qui contient `total_size` et l'index `data_slots` complet) est
-écrit en dernier, lors du `flush()` final. Tant qu'il n'est pas mis à jour,
-le fichier apparaît avec son ancienne taille dans le répertoire parent.
-
-Les chunks de continuation écrits en write-through sont physiquement sur
-disque mais non référencés dans le slot tête — ils seront inclus dans
-l'index lors du prochain `flush()`. Un crash entre le write-through et le
-`flush()` final laisse des slots orphelins qui seront récupérés par un
-éventuel outil de réparation (`fsck`).
+écrit en dernier, lors du `flush()` du fichier. Tant qu'il n'est pas mis à
+jour, le fichier apparaît avec son ancienne taille. Les slots sont réécrits en
+place : un plantage au milieu de l'écriture d'un slot rend ce slot illisible
+(l'AEAD échoue), sans toucher aux autres.
