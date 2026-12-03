@@ -334,7 +334,7 @@ impl SlotStore {
     pub fn save_free_list(&self) -> Result<()> {
         let free = self.free.lock().unwrap();
         let n    = (self.slot_limit - self.slot_start) as usize;
-        let mut bitmap = vec![0u8; (n + 7) / 8];
+        let mut bitmap = vec![0u8; n.div_ceil(8)];
         for &slot in free.iter() {
             let i = (slot - self.slot_start) as usize;
             bitmap[i / 8] |= 1 << (i % 8);

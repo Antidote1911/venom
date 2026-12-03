@@ -155,7 +155,7 @@ pub fn encode_key_file_protected(
     // Derive encryption key from passphrase
     let derived = {
         let mut kdf = kdf_params_for_profile(if kdf_profile == 1 { "sensitive" } else { "interactive" });
-        kdf.salt = hex::encode(&salt);
+        kdf.salt = hex::encode(salt);
         derive_key(passphrase, &kdf)?
     };
     let enc_key = derived.as_array_32().unwrap();

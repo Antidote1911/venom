@@ -400,7 +400,7 @@ fn merkle_detects_tampered_slot() {
     drop(c);
 
     // Externally flip a byte in that slot's raw encrypted data.
-    let offset = (DATA_AREA_OFFSET + slot * SLOT_SIZE as u64 + 10) as u64;
+    let offset = DATA_AREA_OFFSET + slot * SLOT_SIZE as u64 + 10;
     let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     use std::io::{Seek, SeekFrom, Write};
     f.seek(SeekFrom::Start(offset)).unwrap();

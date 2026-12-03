@@ -1,4 +1,5 @@
 pub mod container;
+pub mod engine;
 
 pub use container::{VnmContainer, HiddenVolumeOptions, MIN_SIZE};
 
