@@ -172,15 +172,28 @@ pub mod driver {
         Ok(())
     }
 
+    /// Free every slot in `ids`.  All are freed even if a wipe fails; the
+    /// result is EIO if any wipe failed (old ciphertext may remain on disk).
+    fn free_ids(container: &VnmContainer, ids: impl IntoIterator<Item = u64>) -> Result<(), i32> {
+        let mut res = Ok(());
+        for id in ids {
+            if container.free_node(id).is_err() { res = Err(EIO); }
+        }
+        res
+    }
+
     /// Free all slots in an index_chain linked list.
-    fn free_index_chain(container: &VnmContainer, first: Option<u64>) {
+    fn free_index_chain(container: &VnmContainer, first: Option<u64>) -> Result<(), i32> {
+        let mut res = Ok(());
         let mut cur = first;
         while let Some(slot) = cur {
             cur = match container.read_node(slot) {
-                Ok(VaultNode::FileIndex(fi)) => { container.free_node(slot); fi.next_index }
-                _ => { container.free_node(slot); None }
+                Ok(VaultNode::FileIndex(fi)) => fi.next_index,
+                _ => None,
             };
+            if container.free_node(slot).is_err() { res = Err(EIO); }
         }
+        res
     }
 
     /// Split continuation ids between the head (first MAX_DIRECT_SLOTS) and a
@@ -193,19 +206,18 @@ pub mod driver {
 
     /// Free every slot of the node at `slot`: a file's head, continuation
     /// slots and index chain, or every block of an (empty) directory chain.
-    fn free_node_tree(container: &VnmContainer, slot: u64) {
+    fn free_node_tree(container: &VnmContainer, slot: u64) -> Result<(), i32> {
         match container.read_node(slot) {
             Ok(VaultNode::File(_)) => {
+                let mut res = Ok(());
                 if let Ok((_, chain, map)) = build_slot_map(container, slot) {
-                    for id in map.into_iter().flatten() { container.free_node(id); }
-                    free_index_chain(container, chain);
+                    res = free_ids(container, map.into_iter().flatten())
+                        .and(free_index_chain(container, chain));
                 }
-                container.free_node(slot);
+                free_ids(container, [slot]).and(res)
             }
-            Ok(VaultNode::Directory(_)) => {
-                if container.dir_free(slot).is_err() { container.free_node(slot); }
-            }
-            _ => container.free_node(slot),
+            Ok(VaultNode::Directory(_)) => container.dir_free(slot).map_err(|_| EIO),
+            _ => free_ids(container, [slot]),
         }
     }
 
@@ -382,12 +394,12 @@ pub mod driver {
             }
 
             // ── Step 2: free excess slots if file was truncated ───────────────
+            // A failed wipe is reported after the head is rewritten, so the
+            // file stays consistent.
+            let mut wiped = Ok(());
             if of.slot_map.len() > n_chunks.max(1) {
-                for opt in of.slot_map.drain(n_chunks.max(1)..) {
-                    if let Some(slot_id) = opt {
-                        container.free_node(slot_id);
-                    }
-                }
+                let excess: Vec<u64> = of.slot_map.drain(n_chunks.max(1)..).flatten().collect();
+                wiped = free_ids(&container, excess);
                 of.meta_dirty = true;
             }
 
@@ -413,7 +425,7 @@ pub mod driver {
                     .collect();
 
                 // Free old index chain, build new one
-                free_index_chain(&container, of.index_chain);
+                wiped = wiped.and(free_index_chain(&container, of.index_chain));
                 let (data_slots, new_chain) = split_index(&container, all_cont)?;
 
                 of.index_chain = new_chain;
@@ -428,7 +440,7 @@ pub mod driver {
 
             of.dirty.clear();
             of.meta_dirty = false;
-            Ok(())
+            wiped
         }
 
         fn flush_all(&mut self) {
@@ -453,7 +465,7 @@ pub mod driver {
             let new_dir = VaultNode::Directory(DirectoryBlock::empty());
             let slot    = self.container.write_node(&new_dir).map_err(|_| EIO)?;
             let entry   = DirEntry { name: name.to_string(), slot, kind: NodeKind::Directory };
-            if let Err(e) = self.dir_add_entry(p_slot, entry) { self.container.free_node(slot); return Err(e); }
+            if let Err(e) = self.dir_add_entry(p_slot, entry) { let _ = self.container.free_node(slot); return Err(e); }
             let ino = self.inodes.write().unwrap().get_or_alloc(slot);
             Ok((ino, new_dir))
         }
@@ -477,7 +489,7 @@ pub mod driver {
             });
             let head    = self.container.write_node(&node).map_err(|_| EIO)?;
             let entry   = DirEntry { name: name.to_string(), slot: head, kind: NodeKind::File };
-            if let Err(e) = self.dir_add_entry(p_slot, entry) { self.container.free_node(head); return Err(e); }
+            if let Err(e) = self.dir_add_entry(p_slot, entry) { let _ = self.container.free_node(head); return Err(e); }
             let ino = self.inodes.write().unwrap().get_or_alloc(head);
             let fh  = self.alloc_fh();
             self.open_files.insert(fh, OpenFile {
@@ -493,9 +505,9 @@ pub mod driver {
             let removed = self.dir_remove_entry(p_slot, name)?;
             // Evict any open handles for this head slot
             self.open_files.retain(|_, of| of.head_slot != removed);
-            free_node_tree(&self.container, removed);
+            let freed = free_node_tree(&self.container, removed);
             self.inodes.write().unwrap().remove_slot(removed);
-            Ok(())
+            freed
         }
 
         pub fn op_rename(&mut self, parent: u64, name: &str, newparent: u64, newname: &str) -> Result<(), i32> {
@@ -508,8 +520,9 @@ pub mod driver {
             };
             if let Some(old) = self.container.dir_remove(np_slot, |e| e.name == newname).map_err(|_| EIO)? {
                 self.open_files.retain(|_, of| of.head_slot != old.slot);
-                free_node_tree(&self.container, old.slot);
+                let freed = free_node_tree(&self.container, old.slot);
                 self.inodes.write().unwrap().remove_slot(old.slot);
+                freed?;
             }
             self.container.dir_add(np_slot, DirEntry { name: newname.to_string(), slot: moved, kind }).map_err(|_| EIO)
         }
@@ -661,10 +674,8 @@ pub mod driver {
                 let n_chunks = if new_size == 0 { 0 } else { (new_size as usize).div_ceil(CHUNK_SIZE) };
                 let (_, old_chain, mut slot_map) = build_slot_map(&container, head_slot)?;
                 // Free continuation slots past the new end (slot_map[0] is the head).
-                for id in slot_map.drain(n_chunks.max(1).min(slot_map.len())..).flatten() {
-                    container.free_node(id);
-                }
-                free_index_chain(&container, old_chain);
+                let excess: Vec<u64> = slot_map.drain(n_chunks.max(1).min(slot_map.len())..).flatten().collect();
+                let wiped = free_ids(&container, excess).and(free_index_chain(&container, old_chain));
                 let kept: Vec<u64> = slot_map.into_iter().skip(1).flatten().collect();
                 let (data_slots, index_chain) = split_index(&container, kept)?;
                 let mut data = fb.data;
@@ -672,6 +683,7 @@ pub mod driver {
                 container.update_node(head_slot, &VaultNode::File(FileBlock {
                     kind: NodeKind::File, total_size: new_size, data_slots, index_chain, data,
                 })).map_err(|_| EIO)?;
+                wiped?;
             } else {
                 self.container.update_node(head_slot, &VaultNode::File(FileBlock {
                     total_size: new_size, ..fb

@@ -468,7 +468,9 @@ impl VnmContainer {
         let payload = rmp_serde::to_vec_named(node).map_err(|e| VnmError::Serialization(e.to_string()))?;
         self.store.write(slot, &payload)
     }
-    pub fn free_node(&self, slot: u64) { self.store.free_slot(slot); }
+    /// Free `slot` (wiped with random bytes).  An error means the wipe failed;
+    /// the slot is freed anyway.
+    pub fn free_node(&self, slot: u64) -> Result<()> { self.store.free_slot(slot) }
 
     // ── Directories (chain of DirectoryBlocks) ────────────────────────────────
 
@@ -510,7 +512,7 @@ impl VnmContainer {
         let new_slot = self.write_node(&VaultNode::Directory(new_block))?;
         last.next = Some(new_slot);
         if let Err(e) = self.update_node(*last_slot, &VaultNode::Directory(last.clone())) {
-            self.free_node(new_slot);
+            let _ = self.free_node(new_slot);
             return Err(e);
         }
         Ok(())
@@ -528,7 +530,7 @@ impl VnmContainer {
                 let (prev_slot, prev)   = &mut chain[i - 1];
                 prev.next = empty.next;
                 self.update_node(*prev_slot, &VaultNode::Directory(prev.clone()))?;
-                self.free_node(empty_slot);
+                self.free_node(empty_slot)?;
             } else {
                 let (s, d) = &chain[i];
                 self.update_node(*s, &VaultNode::Directory(d.clone()))?;
@@ -540,8 +542,11 @@ impl VnmContainer {
 
     /// Free every block of the directory at `slot`, the first one included.
     pub fn dir_free(&self, slot: u64) -> Result<()> {
-        for (s, _) in self.dir_chain(slot)? { self.free_node(s); }
-        Ok(())
+        let mut res = Ok(());
+        for (s, _) in self.dir_chain(slot)? {
+            if let Err(e) = self.free_node(s) { res = Err(e); }
+        }
+        res
     }
     pub fn root_slot(&self) -> u64 { self.root_slot }
     pub fn path(&self) -> &Path { &self.path }

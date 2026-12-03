@@ -190,11 +190,15 @@ impl SlotStore {
         free.pop().ok_or(VnmError::NoSpaceLeft)
     }
 
-    pub fn free_slot(&self, slot: u64) {
-        let _ = self.wipe(slot);
+    /// Wipe `slot` and return it to the free list.  The slot is freed even
+    /// if the wipe fails (it is no longer referenced), but the error is
+    /// returned: its old ciphertext may still be on disk.
+    pub fn free_slot(&self, slot: u64) -> Result<()> {
+        let wiped = self.wipe(slot);
         let mut free = self.free.lock().unwrap();
         let pos = free.partition_point(|&s| s > slot);
         free.insert(pos, slot);
+        wiped
     }
 
     pub fn current_generation(&self) -> u64 {

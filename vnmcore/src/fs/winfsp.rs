@@ -128,7 +128,7 @@ impl Inner {
         let mut next = existing.next_slot;
         while let Some(slot) = next {
             next = match self.container.read_node(slot) {
-                Ok(VaultNode::File(c)) => { let n = c.next_slot; self.container.free_node(slot); n }
+                Ok(VaultNode::File(c)) => { let n = c.next_slot; let _ = self.container.free_node(slot); n }
                 _ => None,
             };
         }
@@ -387,7 +387,7 @@ impl FileSystemContext for VenomWinfsp {
         // Add to parent directory
         let parent_dir = inner.dir_entries(parent_slot).ok_or(FspError::ENOENT)?;
         if parent_dir.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
-            inner.container.free_node(new_slot);
+            let _ = inner.container.free_node(new_slot);
             return Err(FspError::EEXIST);
         }
         inner.container.dir_add(parent_slot, DirEntry {
@@ -590,7 +590,7 @@ impl FileSystemContext for VenomWinfsp {
         if new_parent.iter().any(|e| e.name.eq_ignore_ascii_case(new_name)) {
             if !replace_if_exists { return Err(FspError::EEXIST); }
             if let Ok(Some(old)) = inner.container.dir_remove(new_parent_slot, |e| e.name.eq_ignore_ascii_case(new_name)) {
-                inner.container.free_node(old.slot);
+                let _ = inner.container.free_node(old.slot);
                 inner.inodes.remove(old.slot);
             }
         }
@@ -703,12 +703,12 @@ fn delete_slot_from_tree(inner: &mut Inner, target_slot: u64) -> Result<(), ()> 
                 let mut next = f.next_slot;
                 while let Some(s) = next {
                     next = match inner.container.read_node(s) {
-                        Ok(VaultNode::File(c)) => { let n = c.next_slot; inner.container.free_node(s); n }
+                        Ok(VaultNode::File(c)) => { let n = c.next_slot; let _ = inner.container.free_node(s); n }
                         _ => None,
                     };
                 }
             }
-            inner.container.free_node(target);
+            let _ = inner.container.free_node(target);
             inner.inodes.remove(target);
             return true;
         }
