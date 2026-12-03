@@ -49,11 +49,10 @@ target_include_directories(venom-qt PRIVATE
 
 # ── Linker ────────────────────────────────────────────────────────────────────
 if(UNIX AND NOT APPLE)
-    find_library(FUSE3_LIB NAMES fuse3 REQUIRED)
+    # fuser talks to /dev/fuse through fusermount3: no libfuse to link.
     target_link_libraries(venom-qt PRIVATE
         Qt6::Core Qt6::Widgets Qt6::Concurrent
         "${VNM_LIB_DIR}/libvnmcore_ffi.a"
-        ${FUSE3_LIB}
         dl pthread m
     )
 elseif(APPLE)
