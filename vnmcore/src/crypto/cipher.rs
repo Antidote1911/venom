@@ -13,11 +13,17 @@ use rand::RngCore;
 use crate::{Result, VnmError};
 use crate::container::CipherAlgorithm;
 
-// On-disk VNMB block format:
+// Two block framings share the same AEAD core:
+//
+// Sealed block (`seal` / `open`) — used for everything inside a container.
+// No plaintext marker at all: the block is indistinguishable from random.
+//   [0..N]       nonce(s) — N depends on cipher
+//   [N..]        ciphertext + tag(s)
+//
+// VNMB block (`encrypt_block` / `decrypt_block`) — used by key files:
 //   [0..4]       magic  b"VNMB"
 //   [4..8]       version u32 LE = 1
-//   [8..8+N]     nonce(s) — N depends on cipher
-//   [8+N..]      ciphertext + tag(s)
+//   [8..]        sealed block
 //
 // Nonce sizes per cipher:
 //   XChaCha20-Poly1305 : N = 24  (192-bit random nonce)
@@ -72,8 +78,16 @@ type SerpentEax = Eax<Serpent256>;
 
 /// Number of extra bytes a VNMB block adds over its plaintext.
 pub fn vnmb_overhead(cipher: CipherAlgorithm) -> usize {
-    NONCE_OFFSET + nonce_section_len(cipher) + tags_len(cipher)
+    NONCE_OFFSET + seal_overhead(cipher)
 }
+
+/// Number of extra bytes a sealed block adds over its plaintext.
+pub fn seal_overhead(cipher: CipherAlgorithm) -> usize {
+    nonce_section_len(cipher) + tags_len(cipher)
+}
+
+/// Largest sealed-block overhead over all ciphers (Triple: 55 + 48).
+pub const SEAL_OVERHEAD_MAX: usize = TRIPLE_NONCE_LEN + 48;
 
 fn nonce_section_len(cipher: CipherAlgorithm) -> usize {
     match cipher {
@@ -119,23 +133,41 @@ fn derive_triple_keys(k_master: &[u8; 32]) -> TripleKeys {
 
 // ── encrypt_block ─────────────────────────────────────────────────────────────
 
+/// Encrypt into a VNMB block (magic + version + sealed block).
 pub fn encrypt_block(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    let sealed = seal(key, cipher, aad, plaintext)?;
+    let mut buf = Vec::with_capacity(NONCE_OFFSET + sealed.len());
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&VERSION.to_le_bytes());
+    buf.extend_from_slice(&sealed);
+    Ok(buf)
+}
+
+/// Encrypt into a sealed block: nonce(s) + ciphertext + tag(s), no marker.
+pub fn seal(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     match cipher {
         CipherAlgorithm::Triple => encrypt_triple(key, aad, plaintext),
         _                       => encrypt_single(key, cipher, aad, plaintext),
     }
 }
 
+fn strip_vnmb_frame(data: &[u8]) -> Result<&[u8]> {
+    if data.len() < NONCE_OFFSET || &data[0..4] != MAGIC { return Err(VnmError::AuthenticationFailed); }
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if version != VERSION {
+        return Err(VnmError::InvalidFormat(format!("unknown VNMB block version {version}")));
+    }
+    Ok(&data[NONCE_OFFSET..])
+}
+
 fn encrypt_single(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let nlen = nonce_section_len(cipher);
-    let hlen = NONCE_OFFSET + nlen;
+    let hlen = nlen;
 
     let mut nonce_bytes = vec![0u8; nlen];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
     let mut buf = Vec::with_capacity(hlen + plaintext.len() + 16);
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&nonce_bytes);
     buf.extend_from_slice(plaintext);
 
@@ -221,9 +253,7 @@ fn encrypt_triple(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8
         layer3.extend_from_slice(tag.as_slice());
     } // layer3 = P+48
 
-    let mut buf = Vec::with_capacity(NONCE_OFFSET + TRIPLE_NONCE_LEN + layer3.len());
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&VERSION.to_le_bytes());
+    let mut buf = Vec::with_capacity(TRIPLE_NONCE_LEN + layer3.len());
     buf.extend_from_slice(&nonce1);
     buf.extend_from_slice(&nonce2);
     buf.extend_from_slice(&nonce3);
@@ -233,7 +263,13 @@ fn encrypt_triple(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8
 
 // ── decrypt_block ─────────────────────────────────────────────────────────────
 
+/// Decrypt a VNMB block (magic + version + sealed block).
 pub fn decrypt_block(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    open(key, cipher, aad, strip_vnmb_frame(data)?)
+}
+
+/// Decrypt a sealed block.
+pub fn open(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     match cipher {
         CipherAlgorithm::Triple => decrypt_triple(key, aad, data),
         _                       => decrypt_single(key, cipher, aad, data),
@@ -242,16 +278,11 @@ pub fn decrypt_block(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], data: 
 
 fn decrypt_single(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let nlen = nonce_section_len(cipher);
-    let hlen = NONCE_OFFSET + nlen;
+    let hlen = nlen;
 
     if data.len() < hlen + 16 { return Err(VnmError::AuthenticationFailed); }
-    if &data[0..4] != MAGIC   { return Err(VnmError::AuthenticationFailed); }
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if version != VERSION {
-        return Err(VnmError::InvalidFormat(format!("unknown VNMB block version {version}")));
-    }
 
-    let nonce_bytes = &data[NONCE_OFFSET..NONCE_OFFSET + nlen];
+    let nonce_bytes = &data[..nlen];
     let ct_with_tag = &data[hlen..];
     let tag_start   = ct_with_tag.len() - 16;
     let mut plain   = ct_with_tag[..tag_start].to_vec();
@@ -291,18 +322,13 @@ fn decrypt_single(key: &[u8; 32], cipher: CipherAlgorithm, aad: &[u8], data: &[u
 }
 
 fn decrypt_triple(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let hlen = NONCE_OFFSET + TRIPLE_NONCE_LEN; // 63
+    let hlen = TRIPLE_NONCE_LEN; // 55
 
     if data.len() < hlen + 48 + 1 { return Err(VnmError::AuthenticationFailed); }
-    if &data[0..4] != MAGIC       { return Err(VnmError::AuthenticationFailed); }
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if version != VERSION {
-        return Err(VnmError::InvalidFormat(format!("unknown VNMB block version {version}")));
-    }
 
-    let nonce1: &[u8; N1] = data[8..8+N1].try_into().unwrap();
-    let nonce2: &[u8; N2] = data[8+N1..8+N1+N2].try_into().unwrap();
-    let nonce3: &[u8; N3] = data[8+N1+N2..hlen].try_into().unwrap();
+    let nonce1: &[u8; N1] = data[..N1].try_into().unwrap();
+    let nonce2: &[u8; N2] = data[N1..N1+N2].try_into().unwrap();
+    let nonce3: &[u8; N3] = data[N1+N2..hlen].try_into().unwrap();
 
     let keys = derive_triple_keys(key);
 
@@ -354,7 +380,19 @@ fn decrypt_triple(key: &[u8; 32], aad: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 
 // ── decrypt_block_into_32 ──────────────────────────────────────────────────────
 
+/// Decrypt a 32-byte VNMB block directly into `out`.
 pub fn decrypt_block_into_32(
+    key:    &[u8; 32],
+    cipher: CipherAlgorithm,
+    aad:    &[u8],
+    data:   &[u8],
+    out:    &mut [u8; 32],
+) -> crate::Result<()> {
+    open_into_32(key, cipher, aad, strip_vnmb_frame(data)?, out)
+}
+
+/// Decrypt a 32-byte sealed block directly into `out`.
+pub fn open_into_32(
     key:    &[u8; 32],
     cipher: CipherAlgorithm,
     aad:    &[u8],
@@ -369,17 +407,12 @@ pub fn decrypt_block_into_32(
     }
 
     let nlen     = nonce_section_len(cipher);
-    let hlen     = NONCE_OFFSET + nlen;
+    let hlen     = nlen;
     let expected = hlen + 32 + 16;
 
     if data.len() != expected { return Err(VnmError::AuthenticationFailed); }
-    if &data[0..4] != MAGIC   { return Err(VnmError::AuthenticationFailed); }
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if version != VERSION {
-        return Err(VnmError::InvalidFormat(format!("unknown VNMB block version {version}")));
-    }
 
-    let nonce_bytes = &data[NONCE_OFFSET..NONCE_OFFSET + nlen];
+    let nonce_bytes = &data[..nlen];
     out.copy_from_slice(&data[hlen..hlen + 32]);
     let tag_bytes = &data[hlen + 32..];
 
