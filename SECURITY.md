@@ -101,13 +101,35 @@ Private key material can be kept exclusively on a USB drive, never written to th
 
 ### Plausible Deniability
 
-- The entire file is filled with cryptographically random bytes at creation.
-- Unused recipient slots are indistinguishable from active slots.
-- **Hidden volumes**: a second encrypted volume lives at the end of the file.
-  Its header is encrypted with a key derived directly from the hidden
-  password — no structural marker distinguishes it from random bytes.
-- The outer header claims full container capacity; no field reveals the
-  existence or size of a hidden volume.
+What an observer without the hidden password sees is the same whether or
+not a hidden volume exists:
+
+- **Same file size** — the layout never depends on the hidden volume (the
+  file tail is always 1024 bytes).
+- **Same outer header** — the outer volume always claims every data slot;
+  the hidden volume lives in the top slots, which the outer volume sees as
+  free space, and its allocation bitmap marks them free.
+- **No plaintext marker** — data slots, headers and recipient slots are sealed
+  blocks (nonce + ciphertext + tag) with no magic, version or length in clear.
+  A used slot cannot be told apart from a free slot (random bytes).
+- **Hidden header is pure noise** — [0..64] Argon2id salt (its low bit carries
+  the KDF profile), [64..68] random, [68..512] sealed body. Its two positions
+  (EOF-512 and [512..1024]) hold random bytes when there is no hidden volume.
+- The entire file is filled with random bytes at creation, and freed slots
+  are overwritten with random bytes.
+
+**Overwrite risk.** Because the outer volume claims the whole capacity, writing
+to it can overwrite the hidden volume once its free space at the start of the
+file runs out (it allocates from the lowest slot up). `VnmContainer::open_protected`
+opens the outer volume with the hidden password as well and keeps the hidden
+slots out of the allocator for that session; nothing about it is written to
+disk. It is not yet exposed in the GUI.
+
+**Limits.**
+- After the hidden volume has been mounted, `~/.config/venom/rollback.json`
+  holds one more container id than there are containers: a local trace.
+- Format v1 containers (before this change) leaked the hidden volume (file
+  size, plaintext markers, outer header slot count) and are no longer opened.
 
 ### Forward Secrecy
 

@@ -1,9 +1,16 @@
-# Venom Container Format — Version 1
+# Venom Container Format — Version 2
 
 Spécification binaire précise du format de conteneur chiffré `.vnm`.
 Toutes les valeurs multi-octets sont en **little-endian**.
 Tous les octets non documentés dans les zones de slots inutilisés sont remplis
 d'octets aléatoires cryptographiquement sûrs (deniabilité plausible).
+
+Le format 1 n'est plus pris en charge : un conteneur v1 (reconnaissable au
+marqueur `VNMB` en clair à l'offset 68) est refusé avec une erreur explicite.
+
+**Principe du format 2** : sans le mot de passe caché, un conteneur avec volume
+caché est identique à un conteneur sans : même taille, même en-tête extérieur,
+aucun marqueur en clair nulle part (slots, en-têtes, slots destinataires).
 
 ---
 
@@ -13,26 +20,22 @@ d'octets aléatoires cryptographiquement sûrs (deniabilité plausible).
 Offset          Taille          Description
 ────────────────────────────────────────────────────────────────────────────────
 0               512             En-tête extérieur — primaire
-512             512             En-tête caché — backup¹  (ou aléatoire si pas de volume caché)
-1 024           15 608          Zone destinataires (password slots + key slots)
-16 632          N × 32 768      Zone de données
-EOF − 1 024     512             En-tête extérieur — backup¹  (ou aléatoire si pas de volume caché)
-EOF − 512       512             En-tête caché — primaire¹  (ou aléatoire si pas de volume caché)
+512             512             En-tête caché — backup  (aléatoire si pas de volume caché)
+1 024           15 224          Zone destinataires (password slots + key slots)
+16 248          N × 32 768      Zone de données (N = capacité totale)
+EOF − 1 024     512             En-tête extérieur — backup
+EOF − 512       512             En-tête caché — primaire  (aléatoire si pas de volume caché)
 ────────────────────────────────────────────────────────────────────────────────
-¹ Présent uniquement si un volume caché a été créé.
 ```
 
-**Taille de queue (tail) et layout des backups :**
+La queue (tail) fait **toujours** 1 024 octets : la taille du fichier ne dépend
+pas de la présence d'un volume caché. Le backup extérieur est à l'extrémité
+opposée du primaire (séparation géographique sur le support).
 
-| Type de conteneur | Tail | Backup extérieur | Backup caché |
-|-------------------|-----:|-----------------|--------------|
-| Extérieur seul    | 512 B | `EOF−512` | — |
-| Avec volume caché | 1 024 B | `EOF−1024` | `[512..1024]` |
-
-Le backup extérieur est placé à l'**extrémité opposée** du fichier par rapport au
-primaire, maximisant la séparation géographique sur le support physique.
-Une corruption localisée (secteur défectueux, tronquage accidentel du début ou
-de la fin) ne peut détruire les deux copies simultanément.
+**Volume caché** : il occupe les `h` derniers slots de la zone de données
+`[N − h, N)`. Le volume extérieur annonce les `N` slots et voit ces slots comme
+de l'espace libre. Il alloue depuis le slot le plus bas, donc n'écrase le volume
+caché que lorsqu'il est presque plein — sauf ouverture en mode protégé (§8).
 
 Constantes :
 
@@ -40,197 +43,149 @@ Constantes :
 |------------------------|--------:|-----------------------------------------------|
 | `HEADER_SIZE`          |     512 | fixe                                          |
 | `HEADER_REGION_SIZE`   |   1 024 | fixe (2 × 512)                                |
+| `TAIL_SIZE`            |   1 024 | fixe (backup extérieur + primaire caché)      |
 | `MAX_PASSWORD_SLOTS`   |       8 | fixe                                          |
 | `MAX_KEY_SLOTS`        |       8 | fixe                                          |
-| `PW_SLOT_SIZE`         |     176 | 32 + 1 + 143  (Triple max, toujours Triple)   |
-| `KEY_SLOT_SIZE`        |   1 743 | 32 + 1 568 + 143                              |
-| `RECIPIENT_AREA_SIZE`  |  15 352 | 8 × 176 + 8 × 1 743                           |
-| `DATA_AREA_OFFSET`     |  16 376 | 1 024 + 15 352                                |
+| `PW_SLOT_SIZE`         |     168 | 32 + 1 + 135  (bloc scellé Triple de 32 o)    |
+| `KEY_SLOT_SIZE`        |   1 735 | 32 + 1 568 + 135                              |
+| `RECIPIENT_AREA_SIZE`  |  15 224 | 8 × 168 + 8 × 1 735                           |
+| `DATA_AREA_OFFSET`     |  16 248 | 1 024 + 15 224                                |
 | `SLOT_SIZE`            |  32 768 | fixe                                          |
 
 Taille minimale d'un fichier conteneur :
-`DATA_AREA_OFFSET + 16 × SLOT_SIZE + 512 = 16 376 + 524 288 + 512 = 541 176 octets`
+`DATA_AREA_OFFSET + 16 × SLOT_SIZE + 1 024 = 16 248 + 524 288 + 1 024 = 541 560 octets`
 
 ---
 
-## 2. En-tête (512 octets)
+## 2. En-têtes (512 octets)
 
-Deux en-têtes existent dans chaque fichier :
-- **En-tête extérieur** : octets `[0..512]`
-- **En-tête caché** : octets `[EOF−512..EOF]` (octets aléatoires si absent)
-
-### 2.1 Champs en clair (octets 0–67)
+### 2.1 En-tête extérieur (`[0..512]`, backup `[EOF−1024..EOF−512]`)
 
 ```
 Offset  Taille  Type        Description
 ──────────────────────────────────────────────────────────────────────────
-0       64      [u8; 64]    salt — sel Argon2id de ce volume (aléatoire)
-64       1      u8          cipher_id — toujours 0 (cipher caché)
-                            Le vrai cipher est découvert lors de l'ouverture
-                            en testant tous les ciphers supportés via AEAD.
-                            Valeur 0 pour tous les nouveaux conteneurs.
+0       64      [u8; 64]    aléatoire (non utilisé)
+64       1      u8          aléatoire
 65       1      u8          kdf_profile_id
                               0 = interactive  (m=65 536 KiB, t=3, p=4)
                               1 = sensitive    (m=262 144 KiB, t=4, p=4)
 66       1      u8          num_password_slots  (0–8)
 67       1      u8          num_key_slots       (0–8)
+68     444      bloc scellé seal(K_master, cipher, b"vnm:header:outer:v2", corps)
 ──────────────────────────────────────────────────────────────────────────
 ```
 
-### 2.2 Bloc VNMB chiffré (octets 68–511, taille variable selon le cipher)
+Les octets 65–67 sont en clair et non authentifiés ; le volume extérieur
+n'étant pas secret, ils ne révèlent rien du volume caché.
 
-Le bloc VNMB (voir §4) contient le corps de l'en-tête chiffré avec
-`K_master` (volume extérieur) ou `Argon2id(password, salt)` (volume caché).
-La taille du corps varie selon le cipher : `body_len = 444 − vnmb_overhead(cipher)`.
+### 2.2 En-tête caché (`[EOF−512..EOF]`, backup `[512..1024]`)
 
-```
-Offset  Taille  Description (XChaCha20-Poly1305)
-──────────────────────────────────────────────────────────────────────────
-68       4      magic b"VNMB"
-72       4      version u32 LE = 1
-76      24      nonce 192 bits (aléatoire par écriture)
-100    396      corps chiffré (body_len = 396)
-496     16      tag AEAD
-──────────────────────────────────────────────────────────────────────────
-
-Offset  Taille  Description (Deoxys-II-256)
-──────────────────────────────────────────────────────────────────────────
-68       4      magic b"VNMB"
-72       4      version u32 LE = 1
-76      15      nonce 120 bits (aléatoire par écriture)
-91     405      corps chiffré (body_len = 405)
-496     16      tag AEAD
-──────────────────────────────────────────────────────────────────────────
-
-Offset  Taille  Description (Serpent-256-EAX)
-──────────────────────────────────────────────────────────────────────────
-68       4      magic b"VNMB"
-72       4      version u32 LE = 1
-76      16      nonce 128 bits (aléatoire par écriture)
-92     404      corps chiffré (body_len = 404)
-496     16      tag AEAD
-──────────────────────────────────────────────────────────────────────────
-
-Offset  Taille  Description (Triple)
-──────────────────────────────────────────────────────────────────────────
-68       4      magic b"VNMB"
-72       4      version u32 LE = 1
-76      24      nonce1 — XChaCha20-Poly1305
-100     15      nonce2 — Deoxys-II-256
-115     16      nonce3 — Serpent-256-EAX
-131    333      corps chiffré (body_len = 333)
-464     16      tag1 (Poly1305)
-480     16      tag2 (Deoxys)
-496     16      tag3 (Serpent EAX)
-──────────────────────────────────────────────────────────────────────────
-```
-
-AAD (données authentifiées non chiffrées) :
-- En-tête extérieur : `b"vnm:header:outer:v1"`
-- En-tête caché    : `b"vnm:header:hidden:v1"`
-
-### 2.3 Corps de l'en-tête (en clair avant chiffrement)
+Aucun champ en clair : l'en-tête est indiscernable d'octets aléatoires.
 
 ```
 Offset  Taille  Type        Description
 ──────────────────────────────────────────────────────────────────────────
-0        4      [u8; 4]     magic b"VNM1"
-4        4      u32 LE      version du corps
-                              1 = volume extérieur (encode_header)
-                              3 = volume caché (encode_header_with_password)
-8        8      u64 LE      data_area_offset = 16 632
-16       8      u64 LE      outer_slots
-                              volume extérieur : nombre de slots alloués
-                              volume caché     : nombre de slots du volume caché
-24       8      u64 LE      hidden_start
-                              volume extérieur : 0
-                              volume caché     : index du 1er slot physique caché
-32       8      u64 LE      root_slot — index du slot racine du système de fichiers
-40       8      u64 LE      created_at — timestamp Unix en secondes
-48      64      [u8; 64]    label — UTF-8 null-paddé
-112     16      [u8; 16]    container_id — identifiant unique pour l'anti-rollback
-128   body−128  [u8]        réservé (zéros)
+0       64      [u8; 64]    sel Argon2id ; bit de poids faible de l'octet 0
+                            = kdf_profile (0 interactive, 1 sensitive)
+64       4      [u8; 4]     aléatoire
+68     444      bloc scellé seal(K_hidden, cipher, b"vnm:header:hidden:v2", corps)
 ──────────────────────────────────────────────────────────────────────────
 ```
 
-### 2.4 Dérivation de clé pour le volume caché
-
-Le volume caché n'utilise **pas** de zone destinataires séparée.
-Sa clé d'en-tête est dérivée directement du mot de passe :
-
 ```
-K_hidden = Argon2id(
-    password   = mot de passe saisi,
-    salt       = en-tête[0..64],
-    profile    = en-tête[65],
-)
+K_hidden = Argon2id(mot de passe caché, salt = en-tête[0..64],
+                    profile = en-tête[0] & 1)
 ```
 
-Cette clé chiffre le corps de l'en-tête caché et sert de `K_master`
-pour tous les slots de données du volume caché.
+`K_hidden` chiffre le corps de l'en-tête caché et sert de `K_master` pour tous
+les slots du volume caché. Le volume caché n'a pas de zone destinataires
+(un seul mot de passe).
+
+### 2.3 Bloc scellé de l'en-tête (octets 68–511)
+
+Le bloc scellé (voir §4) remplit exactement les 444 octets :
+`body_len = 444 − seal_overhead(cipher)`.
+
+| Cipher               | Nonce(s) | Corps | Tag(s) |
+|----------------------|---------:|------:|-------:|
+| XChaCha20-Poly1305   | 24       | 404   | 16     |
+| Deoxys-II-256        | 15       | 413   | 16     |
+| Serpent-256-EAX      | 16       | 412   | 16     |
+| Triple               | 55       | 341   | 48     |
+
+### 2.4 Corps de l'en-tête (en clair avant chiffrement)
+
+```
+Offset  Taille  Type        Description
+──────────────────────────────────────────────────────────────────────────
+0        4      [u8; 4]     magic b"VNM2" (chiffré)
+4        4      u32 LE      version = 2
+8        8      u64 LE      data_area_offset = 16 248
+16       8      u64 LE      outer_slots
+                              en-tête extérieur : N, capacité totale du fichier
+                              en-tête caché     : h, nombre de slots cachés
+24       8      u64 LE      hidden_start
+                              en-tête extérieur : 0
+                              en-tête caché     : N − h, 1er slot caché
+32       8      u64 LE      root_slot — slot du répertoire racine
+40       8      u64 LE      created_at — timestamp Unix en secondes
+48      64      [u8; 64]    label — UTF-8 null-paddé
+112     16      [u8; 16]    container_id — identifiant pour l'anti-rollback
+128   body−128  [u8]        zéros
+──────────────────────────────────────────────────────────────────────────
+```
 
 ---
 
-## 3. Zone destinataires (octets 1 024–16 631)
+## 3. Zone destinataires (octets 1 024–16 247)
 
 Disposition fixe, jamais réallouée :
 
 ```
-Offset                  Taille          Description
+Offset                  Taille                Description
 ──────────────────────────────────────────────────────────────────────────
-1 024                   8 × 176 = 1 408   8 password slots (voir §3.1)
-1 024 + 1 408 = 2 432   8 × 1 743 = 13 944   8 hybrid key slots (voir §3.2)
+1 024                   8 × 168 = 1 344       8 password slots (voir §3.1)
+2 368                   8 × 1 735 = 13 880    8 hybrid key slots (voir §3.2)
 ──────────────────────────────────────────────────────────────────────────
-Total                   15 608 octets
+Total                   15 224 octets
 ```
 
-Les slots inutilisés contiennent des octets aléatoires
-(indiscernables des slots actifs, deniabilité plausible).
+Les slots inutilisés et les octets de remplissage sont aléatoires.
 
-### 3.1 Password slot (176 octets)
+### 3.1 Password slot (168 octets)
 
 Chaque slot chiffre `K_master` avec une clé dérivée du mot de passe.
-**Les password slots utilisent toujours le cipher Triple** (protection maximale
-de la clé maître, indépendamment du cipher du conteneur).
+**Les password slots utilisent toujours le cipher Triple**, quel que soit le
+cipher du conteneur.
 
 ```
-Offset  Taille  Type        Description
+Offset  Taille  Type         Description
 ──────────────────────────────────────────────────────────────────────────
-0       32      [u8; 32]    salt Argon2id (aléatoire, unique par slot)
-32       1      u8          kdf_profile_id (0=interactive, 1=sensitive)
-33     143      VNMB block  K_master chiffré avec Triple
-                            (8+55+32+48 = 143 octets)
+0       32      [u8; 32]     salt Argon2id (aléatoire, unique par slot)
+32       1      u8           kdf_profile_id (0=interactive, 1=sensitive)
+33     135      bloc scellé  K_master chiffré avec Triple (55+32+48)
 ──────────────────────────────────────────────────────────────────────────
-Total  176 octets
 ```
 
-Dérivation de la clé de slot et déchiffrement :
 ```
-slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])   [1× par slot]
-K_master = Triple_decrypt(slot_key, slot[33..176], aad=b"vnm:pw:v1")
+slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])
+K_master = open(slot_key, Triple, aad=b"vnm:pw:v1", slot[33..168])
 ```
 
-À l'ouverture, Argon2id est exécuté **une seule fois** par slot. Si le déchiffrement
-Triple échoue, les anciens formats (XChaCha20, DeoxysII, Serpent-EAX) sont également
-tentés pour la compatibilité ascendante.
-
-### 3.2 Hybrid key slot (1 759 octets)
+### 3.2 Hybrid key slot (1 735 octets)
 
 Chaque slot chiffre `K_master` avec une clé hybride X25519 + ML-KEM-1024.
-
-Aucun fingerprint n'est stocké en clair : tous les slots sont testés à
-l'aveugle à l'ouverture. Cela préserve **l'anonymat des destinataires** —
-un adversaire possédant le conteneur et une liste de clés publiques suspectes
-ne peut pas déterminer à qui le fichier est destiné.
+Aucun fingerprint en clair : tous les slots sont testés à l'aveugle
+(anonymat des destinataires).
 
 ```
-Offset  Taille  Type        Description
+Offset  Taille  Type         Description
 ──────────────────────────────────────────────────────────────────────────
-0       32      [u8; 32]    x25519_eph_pk — clé publique éphémère X25519
-32    1 568      [u8; 1568]  mlkem_ct — chiffré ML-KEM-1024
-1 600  143      VNMB block  K_master chiffré (max 143 B avec Triple)
+0       32      [u8; 32]     x25519_eph_pk — clé publique éphémère X25519
+32    1 568     [u8; 1568]   mlkem_ct — chiffré ML-KEM-1024
+1 600   E       bloc scellé  K_master chiffré avec le cipher du conteneur
+1 600+E 135−E   [u8]         aléatoire
 ──────────────────────────────────────────────────────────────────────────
-Total  1 759 octets
 ```
 
 Dérivation de la clé de slot :
@@ -245,60 +200,57 @@ hybrid_key    = BLAKE3_derive_key(
              ‖ mlkem_ct      (1568 B)
 )
 Pour chaque cipher {XChaCha20-Poly1305, Deoxys-II-256, Serpent-256-EAX, Triple} :
-  enc_len = vnmb_overhead(cipher) + 32
-  K_master = AEAD_decrypt(hybrid_key, slot[1600..1600+enc_len], aad=b"vnm:key:v1")
+  E = seal_overhead(cipher) + 32
+  K_master = open(hybrid_key, cipher, aad=b"vnm:key:v1", slot[1600..1600+E])
   Si succès → cipher découvert
 ```
 
 ---
 
-## 4. Format de bloc VNMB
+## 4. Blocs chiffrés
 
-Tous les payloads chiffrés (en-tête, slots destinataires, slots données)
-utilisent ce format d'enveloppe :
+### 4.1 Bloc scellé (tout le conteneur)
+
+Aucun marqueur : le bloc est indiscernable d'octets aléatoires.
 
 ```
 Offset  Taille        Description
 ──────────────────────────────────────────────────────────────────────────
-0        4            magic b"VNMB"
-4        4            version u32 LE = 1
-8        nonce_len    nonce aléatoire (taille selon cipher, voir tableau)
-8+N      P            ciphertext (P = taille du plaintext)
-8+N+P    tag_len      tag(s) AEAD
+0        nonce_len    nonce(s) aléatoire(s) (taille selon cipher)
+N        P            ciphertext (P = taille du plaintext)
+N+P      tag_len      tag(s) AEAD
 ──────────────────────────────────────────────────────────────────────────
 ```
 
-Tailles par cipher :
+| Cipher               | Nonce | Tag(s) | `seal_overhead` |
+|----------------------|------:|-------:|----------------:|
+| XChaCha20-Poly1305   | 24 B  | 16 B   | 40 B            |
+| Deoxys-II-256        | 15 B  | 16 B   | 31 B            |
+| Serpent-256-EAX      | 16 B  | 16 B   | 32 B            |
+| Triple               | 55 B  | 48 B   | 103 B           |
 
-| Cipher               | Nonce | Tag(s) | Overhead total | body_len (header) |
-|----------------------|------:|-------:|---------------:|------------------:|
-| XChaCha20-Poly1305   | 24 B  | 16 B   | 48 B           | 396 B             |
-| Deoxys-II-256        | 15 B  | 16 B   | 39 B           | 405 B             |
-| Serpent-256-EAX      | 16 B  | 16 B   | 40 B           | 404 B             |
-| Triple               | 55 B  | 48 B   | 111 B          | 333 B             |
+### 4.2 Bloc VNMB (fichiers de clés uniquement)
 
-Tailles de blocs pour les usages courants :
-
-| Plaintext (P) | XChaCha20 | DeoxysII | Serpent-EAX | Triple | Utilisation |
-|--------------:|----------:|---------:|------------:|-------:|-------------|
-| 32 B          | 80 B      | 71 B     | 72 B        | 143 B  | K_master (pw slot : toujours Triple) |
-| 96 B          | 144 B     | 135 B    | 136 B       | 223 B  | Clé privée protégée (.key) |
-| ≤ 32 716 B    | ≤ 32 764 B| ≤ 32 755 B | ≤ 32 756 B | ≤ 32 643 B | Payload d'un slot de données |
+Les fichiers `.key` (§6) gardent l'enveloppe VNMB : `b"VNMB"` + version u32 LE = 1
++ bloc scellé (overhead = 8 + `seal_overhead`).
 
 ---
 
-## 5. Zone de données (à partir de l'offset 16 632)
+## 5. Zone de données (à partir de l'offset 16 248)
 
 ### 5.1 Slot de données (32 768 octets)
 
+Un slot est un bloc scellé qui remplit exactement les 32 768 octets :
+
 ```
-Offset  Taille  Type        Description
-──────────────────────────────────────────────────────────────────────────
-0        4      u32 LE      len — longueur du bloc VNMB qui suit
-4       len     VNMB block  payload chiffré (plaintext ≤ 32 716 octets)
-4+len   pad     [u8]        zéros jusqu'à la fin du slot (32 768 octets)
-──────────────────────────────────────────────────────────────────────────
+slot = seal(slot_key, cipher, aad = slot_index u64 LE,
+            len u32 LE ‖ plaintext ‖ zéros)
+taille du clair chiffré = 32 768 − seal_overhead(cipher)
 ```
+
+La longueur est **à l'intérieur** du chiffré : un slot utilisé ne se distingue
+pas d'un slot libre (aléatoire). Capacité utile garantie quel que soit le cipher :
+`SLOT_PAYLOAD_CAPACITY = 32 768 − 4 − 103 = 32 661 octets`.
 
 **Clé de chiffrement par slot** (isolation des clés) :
 ```
@@ -311,25 +263,29 @@ la clé d'un slot n'expose ni `K_master` ni les clés des autres slots.
 indépendante de la dérivation de clé (protection contre le déplacement).
 
 Index des slots réservés :
-- Slot 0 : bloc d'allocation du volume extérieur (`OUTER_ALLOC_SLOT`)
-- Slot 1 : répertoire racine du volume extérieur (`OUTER_ROOT_SLOT`)
-- Dernier slot du volume caché : bloc d'allocation du volume caché
+- Slot 0 : bloc d'allocation du volume extérieur
+- Slot 1 : répertoire racine du volume extérieur
+- `hidden_start + 1` : répertoire racine du volume caché
+- Dernier slot du fichier (`N − 1`) : bloc d'allocation du volume caché
 
 Les slots libérés sont **écrasés avec des octets aléatoires** (forward secrecy).
 
-### 5.2 Bloc d'allocation (slot 0 pour l'extérieur, slot_limit−1 pour le caché)
-
-Le plaintext déchiffré du slot d'allocation contient :
+### 5.2 Bloc d'allocation (slot 0 pour l'extérieur, N−1 pour le caché)
 
 ```
 Offset  Taille  Type        Description
 ──────────────────────────────────────────────────────────────────────────
 0        8      u64 LE      n — nombre total de slots du volume
-8       ⌈n/8⌉   [u8]        bitmap : bit i = 1 → slot (slot_start + i) est LIBRE
+8        8      u64 LE      génération (anti-rollback, +1 à chaque sauvegarde)
+16      32      [u8; 32]    racine Merkle BLAKE3 des slots utilisés
+                            (tout à zéro = pas encore calculée)
+48      ⌈n/8⌉   [u8]        bitmap : bit i = 1 → slot (slot_start + i) est LIBRE
 ──────────────────────────────────────────────────────────────────────────
 ```
 
-Le bit i du byte k correspond au slot `slot_start + k×8 + i`.
+Le bit i du byte k correspond au slot `slot_start + k×8 + i`. Pour le volume
+extérieur, les slots du volume caché sont toujours marqués libres, y compris
+après une session en mode protégé.
 
 ### 5.3 Nœuds du système de fichiers (MessagePack)
 
@@ -342,8 +298,8 @@ Constantes du système de fichiers :
 | Constante           | Valeur  | Description                                     |
 |---------------------|--------:|-------------------------------------------------|
 | `CHUNK_SIZE`        |  30 000 | octets de données utiles par slot               |
-| `MAX_DIRECT_SLOTS`  |   4 000 | ids de slots max dans le slot tête (~120 Mo)    |
-| `MAX_INDEX_SLOTS`   |   4 080 | ids de slots max par `FileIndexBlock` (~120 Mo) |
+| `MAX_DIRECT_SLOTS`  |     256 | ids de slots max dans le slot tête (~7,7 Mo)    |
+| `MAX_INDEX_SLOTS`   |   3 000 | ids de slots max par `FileIndexBlock` (~90 Mo)  |
 
 ---
 
@@ -356,10 +312,17 @@ Constantes du système de fichiers :
     "entries": [
       { "name": "fichier.txt", "slot": 42, "kind": "file" },
       { "name": "sous-dossier", "slot": 7,  "kind": "directory" }
-    ]
+    ],
+    "next": 93
   }
 }
 ```
+
+Un répertoire est une chaîne de blocs : le premier est au slot du répertoire
+(son identité), les suivants sont reliés par `next` (absent ou `null` sur le
+dernier). Un bloc est rempli jusqu'à ~32 Ko sérialisés avant d'en ouvrir un
+nouveau ; un bloc autre que le premier qui devient vide est retiré de la chaîne
+et libéré.
 
 ---
 
@@ -382,7 +345,9 @@ et les données du chunk 0 en ligne.
 
 - `data_slots` : ids physiques des slots de continuation, dans l'ordre
   (chunk 1 = `data_slots[0]`, chunk 2 = `data_slots[1]`, …).
-  Contient jusqu'à `MAX_DIRECT_SLOTS` entrées (fichiers ≤ ~120 Mo + 30 Ko).
+  Contient jusqu'à `MAX_DIRECT_SLOTS` entrées (fichiers ≤ ~7,7 Mo). La tête
+  contient déjà jusqu'à 30 000 octets de données : il ne reste que ~2,6 Ko pour
+  les ids (9 octets au pire chacun en MessagePack).
 - `index_chain` : slot d'un `FileIndexBlock` si `data_slots` est saturé,
   `null` sinon.
 - `data` : octets du chunk 0 en ligne (≤ `CHUNK_SIZE`).
@@ -408,7 +373,7 @@ Aucun pointeur — l'index est dans le slot tête.
 #### Fichier — index overflow (`VaultNode::FileIndex`, kind=`"file_index"`)
 
 Utilisé uniquement pour les fichiers dépassant `MAX_DIRECT_SLOTS + 1` chunks
-(≈ 120 Mo). Peut chaîner pour supporter des fichiers arbitrairement grands.
+(≈ 7,7 Mo). Peut chaîner pour supporter des fichiers arbitrairement grands.
 
 ```json
 {
@@ -444,12 +409,12 @@ Capacité par niveau d'index :
 | Niveau                       | Chunks supplémentaires | Taille fichier max cumulée |
 |------------------------------|----------------------:|---------------------------|
 | Inline dans tête (chunk 0)   |                     1 | 30 Ko                      |
-| `data_slots` dans tête       |             4 000     | ~120 Mo                    |
-| 1 `FileIndexBlock`           |             4 080     | ~242 Mo                    |
-| N `FileIndexBlock` chaînés   |        N × 4 080      | illimité                   |
+| `data_slots` dans tête       |               256     | ~7,7 Mo                    |
+| 1 `FileIndexBlock`           |             3 000     | ~98 Mo                     |
+| N `FileIndexBlock` chaînés   |        N × 3 000      | illimité (1 Go ≈ 12 blocs) |
 
-Accès aléatoire en O(1) : `chunk_index → data_slots[i]` ou
-O(profondeur de chaîne) ≤ O(2) pour les fichiers < 480 Mo.
+La chaîne d'index est lue en entier à l'ouverture du fichier ; l'accès à un
+chunk est ensuite en O(1).
 
 ---
 
@@ -527,16 +492,16 @@ Algorithme : Argon2id, version 0x13 (NIST SP 800-232).
 
 ### 7.2 Chiffrement authentifié (AEAD)
 
-| ID | Algorithme                          | Nonce    | Tag    | Overhead VNMB |
-|---:|-------------------------------------|:--------:|:------:|:-------------:|
-| 0  | XChaCha20-Poly1305 (défaut)         | 192 bit  | 16 B   | 48 B          |
-| 1  | Deoxys-II-256                       | 120 bit  | 16 B   | 39 B          |
-| 2  | Serpent-256-EAX (CTR + OMAC)        | 128 bit  | 16 B   | 40 B          |
-| 3  | **Triple** (voir §7.3)              | 55 B (3×)| 48 B   | 111 B         |
+| ID | Algorithme                          | Nonce    | Tag    | Overhead scellé |
+|---:|-------------------------------------|:--------:|:------:|:---------------:|
+| 0  | XChaCha20-Poly1305 (défaut)         | 192 bit  | 16 B   | 40 B            |
+| 1  | Deoxys-II-256                       | 120 bit  | 16 B   | 31 B            |
+| 2  | Serpent-256-EAX (CTR + OMAC)        | 128 bit  | 16 B   | 32 B            |
+| 3  | **Triple** (voir §7.3)              | 55 B (3×)| 48 B   | 103 B           |
 
 Le nonce est généré aléatoirement à chaque écriture (non incrémental).
-Le cipher est **toujours caché** : byte 64 du header vaut 0, le vrai cipher est
-découvert lors de l'ouverture par sondage AEAD sur les quatre valeurs.
+Le cipher n'est **jamais stocké** : il est découvert à l'ouverture par sondage
+AEAD sur les quatre valeurs.
 
 **Serpent-256-EAX** : EAX est un mode AEAD composé de CTR + OMAC. OMAC (= CMAC)
 est un MAC basé sur Serpent — la sécurité de l'authentification repose entièrement
@@ -563,19 +528,18 @@ K2 = BLAKE3_derive_key("venom:triple:deoxys",    K_master) — 32 B
 K3 = BLAKE3_derive_key("venom:triple:serpent",   K_master) — 32 B
 ```
 
-**VNMB Triple block layout :**
+**Bloc scellé Triple :**
 
 ```
-[0..4]    magic b"VNMB"
-[4..8]    version u32 LE = 1
-[8..32]   nonce1 — 24 B (XChaCha20-Poly1305)
-[32..47]  nonce2 — 15 B (Deoxys-II-256)
-[47..63]  nonce3 — 16 B (Serpent-256-EAX)
-[63..]    encrypt3(encrypt2(encrypt1(P))) + tag1(16) + tag2(16) + tag3(16)
+[0..24]   nonce1 — 24 B (XChaCha20-Poly1305)
+[24..39]  nonce2 — 15 B (Deoxys-II-256)
+[39..55]  nonce3 — 16 B (Serpent-256-EAX)
+[55..]    encrypt3(encrypt2(encrypt1(P))) + tag1(16) + tag2(16) + tag3(16)
 ```
 
-Overhead total : 8 + 55 (nonces) + 48 (tags) = **111 B** par plaintext.
-`body_len(Triple)` = 444 − 111 = **333 B** (tient dans le header 512 B).
+Overhead total : 55 (nonces) + 48 (tags) = **103 B** par plaintext
+(111 B avec l'enveloppe VNMB des fichiers de clés).
+`body_len(Triple)` = 444 − 103 = **341 B** (tient dans le header 512 B).
 
 ### 7.4 KEM hybride — X25519 + ML-KEM-1024
 
@@ -653,57 +617,47 @@ l'aveugle pour préserver l'anonymat des destinataires.
 ## 8. Procédure d'ouverture
 
 ```
-1. Lire kdf_profile, num_password_slots, num_key_slots depuis l'en-tête [0..512]
-   (byte 64 ignoré — toujours 0 ; le cipher est découvert par sondage AEAD)
+0. Si en-tête[68..72] = b"VNMB" → conteneur v1, refusé (InvalidFormat).
+
+1. Lire kdf_profile, num_password_slots, num_key_slots dans l'en-tête [0..512]
+   (si les deux compteurs valent 0, prendre ceux du backup EOF-1024).
 
 2. Récupérer K_master depuis les slots :
-   a. Pour chaque password slot i à offset (1024 + i×176) :
-        slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])  [1× par slot]
-        K_master = Triple_decrypt(slot_key, slot[33..176], aad=b"vnm:pw:v1")
-        Si échec → tenter les anciens ciphers {XChaCha20, DeoxysII, Serpent-EAX}
-        Si succès → K_master obtenu
+   a. Pour chaque password slot i à offset (1024 + i×168) :
+        slot_key = Argon2id(password, salt=slot[0..32], profile=slot[32])
+        K_master = open(slot_key, Triple, aad=b"vnm:pw:v1", slot[33..168])
+   b. Pour chaque key slot j à offset (2368 + j×1735) :
+        shared_secret = ML-KEM-Decaps + X25519
+        Pour chaque cipher : K_master = open(shared_secret, cipher, aad=b"vnm:key:v1", …)
 
-   b. Pour chaque key slot j à offset (2432 + j×1743) :
-        shared_secret = ML-KEM-Decaps + X25519  [1× par slot]
-        Pour chaque cipher {XChaCha20, DeoxysII, Serpent-EAX, Triple} :
-          K_master = AEAD_decrypt(shared_secret, slot[1600..1600+E], aad=b"vnm:key:v1")
-          Si succès → K_master et cipher découverts
-
-3. Déchiffrer le header avec K_master :
-   Pour chaque copie d'en-tête {[0..512], [EOF-512..EOF], [EOF-1024..EOF-512]} :
+3. Déchiffrer l'en-tête extérieur avec K_master :
+   Pour chaque copie {[0..512], [EOF-1024..EOF-512]} :
      Pour chaque cipher {XChaCha20, DeoxysII, Serpent-EAX, Triple} :
-       body = AEAD_decrypt(slot_key(alloc_slot), cipher, aad, header[68..])
-       Si succès et magic=b"VNM1" → cipher du conteneur découvert
+       corps = open(K_master, cipher, b"vnm:header:outer:v2", en-tête[68..512])
+       Si succès → cipher du conteneur découvert
 
-4. Charger le bloc d'allocation (slot 0) :
-   Déchiffrer avec slot_key(0) → bitmap + génération + merkle_root_stored
-   Si merkle_root_stored ≠ [0;32] :
-     Pour chaque slot utilisé (d'après bitmap) :
-       leaf = BLAKE3_derive_key("venom:merkle:leaf:v1", slot_index_le8 || raw_slot_32kb)
-     Calculer la racine Merkle → comparer avec merkle_root_stored
-     Si mismatch → MerkleIntegrityFailure (un slot a été modifié ou supprimé)
+4. Charger le bloc d'allocation (slot 0) : bitmap + génération + racine Merkle.
+   Si racine ≠ [0;32] : recalculer la racine sur les slots utilisés et comparer
+   (MerkleIntegrityFailure si différente). Vérification anti-rollback.
 
-5. Accéder aux slots via DATA_AREA_OFFSET + slot_index × SLOT_SIZE
-   Chaque lecture : déchiffrer avec slot_key(slot_index)
+5. Accès aux slots : DATA_AREA_OFFSET + slot_index × SLOT_SIZE,
+   déchiffrement avec slot_key(slot_index).
 ```
 
-Pour le volume caché :
+Si le mot de passe n'ouvre pas le volume extérieur, essai du volume caché :
 ```
-1. Tenter d'ouvrir l'en-tête caché primaire [EOF-512..EOF] :
-     K_hidden = Argon2id(password, salt=hdr[0..64], profile=hdr[65])
-     Pour chaque cipher {XChaCha20, DeoxysII, Serpent-EAX, Triple} :
-       body = AEAD_decrypt(K_hidden, cipher, aad, hdr[68..])
-       Si succès → volume caché découvert
-
-2. Si échec → tenter le backup [512..1024] (proche du début du fichier)
-
-3. Si succès : slots du volume caché = [hidden_start .. hidden_start + outer_slots)
+1. Pour chaque copie distincte {[EOF-512..EOF], [512..1024]} (le backup est
+   sauté s'il est identique au primaire) :
+     K_hidden = Argon2id(password, salt=hdr[0..64], profile=hdr[0] & 1)
+     Pour chaque cipher : corps = open(K_hidden, cipher, b"vnm:header:hidden:v2", hdr[68..512])
+2. Si succès : slots du volume caché = [hidden_start .. hidden_start + outer_slots)
 ```
 
-Garanties :
-- Argon2id exécuté **une seule fois** quelle que soit la situation (pas de surcoût pour les backups).
-- Mauvais mot de passe : échec immédiat, aucune copie supplémentaire essayée.
-- Corruption localisée (secteur défectueux en début ou fin de fichier) : récupération transparente.
+**Mode protégé** (`VnmContainer::open_protected(chemin, credential, mot_de_passe_caché)`) :
+ouvre le volume extérieur, puis l'en-tête caché avec le mot de passe caché. Si
+un slot du volume caché est déjà utilisé par le volume extérieur, l'ouverture
+échoue (volume caché déjà écrasé). Sinon les slots cachés sont retirés de
+l'allocateur pour la session, mais restent marqués libres sur disque.
 
 ---
 

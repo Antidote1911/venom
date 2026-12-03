@@ -35,29 +35,31 @@ venom/
 
 ## Done
 
-### Container format — `.vnm` (version 1, definitive)
+### Container format — `.vnm` (version 2; see FORMAT.md)
 
 ```
-[0..512]         Outer header (VNM1) — encrypted with K_master
+[0..512]         Outer header — sealed with K_master
 [512..1024]      Hidden header backup (or random bytes)
-[1024..2432]     Password recipient area: 8 × 176 B
-                   salt(32) + profile(1) + Triple_AEAD(K_master, 143B)
+[1024..2368]     Password recipient area: 8 × 168 B
+                   salt(32) + profile(1) + sealed Triple(K_master, 135 B)
                    Password slots always use Triple regardless of container cipher.
-[2432..16376]    Hybrid key recipient area: 8 × 1743 B
-                   x25519_eph_pk(32) + mlkem_ct(1568) + AEAD(K_master, ≤143B)
-[16376..]        Data slots (32 KB each)
+[2368..16248]    Hybrid key recipient area: 8 × 1735 B
+                   x25519_eph_pk(32) + mlkem_ct(1568) + sealed(K_master, ≤135 B)
+[16248..]        Data slots (32 KB each, each one sealed block, no clear field)
 [EOF-1024..EOF-512]  Outer header backup
 [EOF-512..EOF]   Hidden header primary (or random bytes)
 ```
+
+Version 1 containers are no longer opened (they leaked the hidden volume).
 
 **Key design**: `K_master` is a random 32-byte key, never derived from a password.
 Credentials only serve to decrypt `K_master`. Adding or revoking a recipient
 **never re-encrypts any data**.
 
 - [x] Slot layout, header format, allocation bitmap, file chain — definitive
-- [x] **Format V1 is definitive** — all intermediate development versions removed
+- [x] **Format v2** — no plaintext marker anywhere; same file size and outer header with or without a hidden volume; `open_protected` keeps the hidden volume safe while writing to the outer one
 - [x] Serialization: MessagePack (`rmp-serde`, named fields) — readable from any language
-- [x] Header backup: outer at EOF-512/EOF-1024 (geographic separation), hidden at [512..1024]
+- [x] Header backup: outer at EOF-1024 (geographic separation), hidden at [512..1024]
 - [x] Anti-rollback: monotonic generation counter in allocation block + `~/.config/venom/rollback.json`
 
 ### Cipher algorithms
@@ -276,7 +278,7 @@ container.read_node / write_node / update_node / free_node / flush
 5. **Plaintext paths in config** — container locations visible in `~/.config/venom/`.
 6. **`.goutputstream-*` residues** — fixed with `FOPEN_DIRECT_IO`; clean:
    `find <mp> -name '.goutputstream-*' -delete`.
-7. **Outer safe-fill unenforced** — no GUI guard against overwriting hidden volume data.
+7. **Hidden volume protection not in the GUI** — `VnmContainer::open_protected` exists in the core, but the GUI can neither create a hidden volume nor mount in protected mode.
 8. **WinFSP untested on real hardware** — driver compiles, no live session validated.
 9. **Unprotected `.key` files rely on filesystem permissions** — if no passphrase is
    set, `chmod 600` is the only protection. Use the Key Manager to add passphrase

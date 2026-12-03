@@ -19,7 +19,7 @@ indistinguishable from encrypted data, enabling plausible deniability.
 - **Post-quantum recipients** — X25519 + ML-KEM-1024 hybrid KEM (NIST FIPS 203)
 - **Multi-recipient** — up to 8 password slots and 8 hybrid key slots per container
 - **Recipient anonymity** — no plaintext fingerprint in key slots; all slots tried blindly
-- **Hidden volumes** — a second encrypted volume lives at EOF, indistinguishable from random bytes
+- **Hidden volumes** — a second encrypted volume in the top slots: same file size, same outer header, no plaintext marker anywhere, so it is indistinguishable from free space (see [SECURITY.md](SECURITY.md))
 - **Anti-rollback** — monotonic generation counter detects container replacement with an older copy
 - **Forward secrecy** — freed slots are immediately overwritten with random bytes
 - **K_master in locked memory** — master key generated and decrypted directly into `mlock`'d heap pages, never written to swap
