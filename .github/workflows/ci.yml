@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Linux — build, tests, clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Release: the Argon2id KDF makes debug-mode tests very slow.
+      - run: cargo build --workspace --all-targets --release --locked
+      - run: cargo test --workspace --release --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  windows:
+    name: Windows — clippy (WinFSP driver)
+    runs-on: windows-latest
+    env:
+      # winfsp's `docsrs` feature needs #![feature(doc_cfg)].
+      RUSTC_BOOTSTRAP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Type-checks the WinFSP driver against pre-generated bindings, without
+      # WinFSP installed. Not a usable build: it does not link.
+      - run: cargo clippy -p vnmcore -p vnmcore-ffi --no-default-features --features vnmcore-ffi/winfsp-docs --locked -- -D warnings
+
+  gui:
+    name: Qt GUI — build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y qt6-base-dev cmake ninja-build libgl-dev
+      - run: cmake -S venom -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Ignored advisories are listed, with reasons, in .cargo/audit.toml.
+      - run: cargo audit --deny warnings
