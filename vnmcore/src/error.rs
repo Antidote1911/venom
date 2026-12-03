@@ -14,6 +14,9 @@ pub enum VnmError {
     #[error("Slot not found: {0}")]
     SlotNotFound(u64),
 
+    #[error("No hidden volume opens with this password")]
+    HiddenVolumeNotFound,
+
     #[error("Slot {0} is not a directory")]
     NotADirectory(u64),
 

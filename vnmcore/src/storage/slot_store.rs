@@ -11,6 +11,13 @@
 //!
 //! Free lists are kept in memory and persisted to the allocation block on flush.
 //!
+//! ## Slot format
+//!
+//! A slot is one sealed block of exactly SLOT_SIZE bytes:
+//!   seal(slot_key, cipher, aad = slot index, len u32 LE || plaintext || zero padding)
+//! Nothing is in clear, so a used slot cannot be told apart from a free
+//! (random) one.
+//!
 //! ## Allocation block format (has_generation = true)
 //!
 //!   [0..8]   n: u64 LE — total slot count
@@ -32,13 +39,13 @@ use crate::locked_memory::LockedMemory;
 
 use crate::{Result, VnmError};
 use crate::container::{CipherAlgorithm, DATA_AREA_OFFSET, SLOT_SIZE};
-use crate::crypto::{decrypt_block, encrypt_block};
+use crate::crypto::{open, seal, seal_overhead};
 use crate::storage::merkle::compute_merkle_root;
 
 /// Maximum plaintext bytes that fit in one slot, whatever the cipher.
-/// SLOT_SIZE minus the 4-byte length prefix minus the worst-case VNMB
-/// overhead (Triple: 111 bytes; single ciphers: 48).
-pub const SLOT_PAYLOAD_CAPACITY: usize = SLOT_SIZE - 4 - 111;
+/// SLOT_SIZE minus the encrypted 4-byte length minus the worst-case sealed
+/// overhead (Triple: 103 bytes; single ciphers: 31 to 40).
+pub const SLOT_PAYLOAD_CAPACITY: usize = SLOT_SIZE - 4 - crate::crypto::SEAL_OVERHEAD_MAX;
 
 /// Byte size of the generation + merkle prefix in the alloc block (has_generation = true).
 const ALLOC_HEADER_LEN: usize = 8 + 8 + 32; // n + gen + merkle_root
@@ -57,6 +64,9 @@ pub struct SlotStore {
     cached_merkle_root: Mutex<[u8; 32]>,
     /// Set whenever a slot is written or wiped; cleared after `update_merkle_root()`.
     merkle_dirty: AtomicBool,
+    /// Slots that must never be allocated nor counted as used, and that are
+    /// persisted as free: the hidden volume, in protected mode.  In memory only.
+    reserved: Mutex<Option<(u64, u64)>>,
 }
 
 impl SlotStore {
@@ -81,6 +91,7 @@ impl SlotStore {
             has_generation,
             cached_merkle_root: Mutex::new([0u8; 32]),
             merkle_dirty: AtomicBool::new(false),
+            reserved: Mutex::new(None),
         }
     }
 
@@ -104,18 +115,18 @@ impl SlotStore {
 
     /// Encrypt `plaintext` and write it to `slot`.
     pub fn write(&self, slot: u64, plaintext: &[u8]) -> Result<()> {
-        let slot_key = self.derive_slot_key(slot);
-        let aad      = slot.to_le_bytes();
-        let encrypted = encrypt_block(&slot_key, self.cipher, &aad, plaintext)?;
-
-        if encrypted.len() + 4 > SLOT_SIZE {
+        let inner_len = SLOT_SIZE - seal_overhead(self.cipher);
+        if 4 + plaintext.len() > inner_len {
             return Err(VnmError::Serialization("plaintext too large for one slot".into()));
         }
+        let mut inner = vec![0u8; inner_len];
+        inner[0..4].copy_from_slice(&(plaintext.len() as u32).to_le_bytes());
+        inner[4..4 + plaintext.len()].copy_from_slice(plaintext);
 
-        let mut buf = vec![0u8; SLOT_SIZE];
-        let len = encrypted.len() as u32;
-        buf[0..4].copy_from_slice(&len.to_le_bytes());
-        buf[4..4 + encrypted.len()].copy_from_slice(&encrypted);
+        let slot_key = self.derive_slot_key(slot);
+        let aad      = slot.to_le_bytes();
+        let buf = seal(&slot_key, self.cipher, &aad, &inner)?;
+        debug_assert_eq!(buf.len(), SLOT_SIZE);
 
         {
             let mut f = self.file.lock().unwrap();
@@ -135,15 +146,17 @@ impl SlotStore {
             f.read_exact(&mut buf)?;
         }
 
-        let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
-        if len < 36 || 4 + len > SLOT_SIZE {
-            return Err(VnmError::CorruptedSlot(slot, "invalid length prefix".into()));
-        }
-
         let slot_key = self.derive_slot_key(slot);
         let aad      = slot.to_le_bytes();
-        decrypt_block(&slot_key, self.cipher, &aad, &buf[4..4 + len])
-            .map_err(|_| VnmError::CorruptedSlot(slot, "authentication failed".into()))
+        let mut inner = open(&slot_key, self.cipher, &aad, &buf)
+            .map_err(|_| VnmError::CorruptedSlot(slot, "authentication failed".into()))?;
+        let len = u32::from_le_bytes(inner[0..4].try_into().unwrap()) as usize;
+        if 4 + len > inner.len() {
+            return Err(VnmError::CorruptedSlot(slot, "invalid length".into()));
+        }
+        inner.truncate(4 + len);
+        inner.drain(..4);
+        Ok(inner)
     }
 
     /// Overwrite `slot` with random bytes (called on free for forward secrecy).
@@ -160,6 +173,17 @@ impl SlotStore {
     }
 
     // ── Allocation ────────────────────────────────────────────────────────────
+
+    /// Protected mode: take `[start, end)` out of the free list for this
+    /// session, without ever recording it as used on disk.
+    pub fn reserve_range(&self, start: u64, end: u64) {
+        self.free.lock().unwrap().retain(|&s| s < start || s >= end);
+        *self.reserved.lock().unwrap() = Some((start, end));
+    }
+
+    fn is_reserved(&self, slot: u64) -> bool {
+        matches!(*self.reserved.lock().unwrap(), Some((a, b)) if slot >= a && slot < b)
+    }
 
     pub fn alloc(&self) -> Result<u64> {
         let mut free = self.free.lock().unwrap();
@@ -183,7 +207,7 @@ impl SlotStore {
     fn used_slots(&self) -> Vec<u64> {
         let free_set: std::collections::HashSet<u64> = self.free.lock().unwrap().iter().copied().collect();
         (self.slot_start..self.slot_limit)
-            .filter(|&s| s != self.alloc_slot && !free_set.contains(&s))
+            .filter(|&s| s != self.alloc_slot && !free_set.contains(&s) && !self.is_reserved(s))
             .collect()
     }
 
@@ -263,6 +287,14 @@ impl SlotStore {
         for &slot in free.iter() {
             let i = (slot - self.slot_start) as usize;
             bitmap[i / 8] |= 1 << (i % 8);
+        }
+        // Reserved slots are written as free: the on-disk bitmap must look
+        // the same whether or not the volume was opened in protected mode.
+        if let Some((a, b)) = *self.reserved.lock().unwrap() {
+            for slot in a.max(self.slot_start)..b.min(self.slot_limit) {
+                let i = (slot - self.slot_start) as usize;
+                bitmap[i / 8] |= 1 << (i % 8);
+            }
         }
         let new_gen = if self.has_generation {
             self.generation.fetch_add(1, Ordering::Relaxed) + 1

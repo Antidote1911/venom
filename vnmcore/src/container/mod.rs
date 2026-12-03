@@ -4,7 +4,9 @@ pub mod recipient;
 pub use header::{
     HeaderPayload, HEADER_SIZE, HEADER_REGION_SIZE, SLOT_SIZE, DATA_AREA_OFFSET,
     MAX_PASSWORD_SLOTS, MAX_KEY_SLOTS, PW_SLOT_SIZE, KEY_SLOT_SIZE, RECIPIENT_AREA_SIZE,
-    encode_header, decode_header, read_header_plaintext, kdf_params_for_profile_id,
+    TAIL_SIZE, ALL_CIPHERS,
+    encode_header, encode_hidden_header, decode_header, derive_hidden_key, is_v1_header,
+    read_header_plaintext, kdf_params_for_profile_id,
 };
 pub use recipient::{
     encode_password_slot, try_password_slot,
