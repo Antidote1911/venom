@@ -32,7 +32,7 @@
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use zeroize::Zeroize;
 
 pub struct LockedMemory<T: Zeroize> {
@@ -73,7 +73,7 @@ impl<T: Zeroize> LockedMemory<T> {
         #[cfg(target_os = "linux")]
         unsafe { libc::madvise(raw as *mut libc::c_void, size, libc::MADV_DONTDUMP); }
         #[cfg(unix)]
-        if !locked && !WARNED.swap(true, Ordering::Relaxed) {
+        if !locked && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!("venom: warning: mlock failed ({}); keys may be written to swap",
                 std::io::Error::last_os_error());
         }
