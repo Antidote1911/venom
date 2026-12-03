@@ -76,6 +76,12 @@ pub enum OpenCredential<'a> {
     PrivateKey(&'a HybridPrivateKey),
 }
 
+/// A recipient kept by `rotate_master_key`.
+pub enum Recipient<'a> {
+    Password(&'a [u8]),
+    PublicKey(&'a HybridPublicKey),
+}
+
 /// Summary of one recipient slot (for display in the GUI).
 pub struct RecipientInfo {
     pub is_key:     bool,
@@ -495,7 +501,7 @@ impl VnmContainer {
     ///
     /// The slot is overwritten with random bytes; other slots do not move
     /// (they are bound to their index).  Whoever already extracted K_master
-    /// keeps access.
+    /// keeps access: use `rotate_master_key` to revoke for real.
     pub fn remove_key_recipient(&self, slot_index: usize) -> Result<()> {
         let meta = self.outer_header()?;
         if slot_index >= MAX_KEY_SLOTS || meta.key_slot_mask & (1 << slot_index) == 0 {
@@ -506,6 +512,105 @@ impl VnmContainer {
         write_key_slot_raw(&self.path, slot_index, &random_slot)?;
         write_outer_header(&self.path, &self.k_master,
             &HeaderPayload { key_slot_mask: meta.key_slot_mask & !(1 << slot_index), ..meta })
+    }
+
+    /// Revoke every recipient not in `keep`, for real: generate a new
+    /// K_master, re-encrypt every used slot with it, and rewrite the
+    /// recipient area with only the recipients in `keep` (the container does
+    /// not store passwords or public keys, so they must be given again).
+    ///
+    /// Crash-safe: the work is done on a copy next to the container, which
+    /// replaces it atomically (rename) once complete and synced.  Needs free
+    /// disk space for one more copy of the container.  The hidden volume, if
+    /// any, is copied untouched.  The container must not be mounted.
+    ///
+    /// A revoked recipient who kept a copy of the old file can still read the
+    /// data it contained; they cannot read anything written after rotation.
+    pub fn rotate_master_key(self, keep: &[Recipient<'_>]) -> Result<()> {
+        let meta = self.outer_header()?;
+        let n_pw  = keep.iter().filter(|r| matches!(r, Recipient::Password(_))).count();
+        let n_key = keep.len() - n_pw;
+        if keep.is_empty() {
+            return Err(VnmError::InvalidFormat("rotation must keep at least one recipient".into()));
+        }
+        if n_pw > MAX_PASSWORD_SLOTS || n_key > MAX_KEY_SLOTS {
+            return Err(VnmError::InvalidFormat("too many recipients".into()));
+        }
+        self.flush()?;
+
+        let tmp = rotation_tmp_path(&self.path);
+        let _ = std::fs::remove_file(&tmp);
+        let new_gen = match self.write_rotated_copy(&tmp, &meta, keep) {
+            Ok(g) => g,
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
+        };
+        let (path, container_id) = (self.path.clone(), self.container_id);
+        drop(self); // release the old file before replacing it
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent() {
+            if let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
+                let _ = d.sync_all();
+            }
+        }
+        // Only now: before the rename the old file (older generation) must
+        // still be accepted.
+        if container_id != [0u8; 16] {
+            RollbackState::load().update(&container_id, new_gen)?;
+        }
+        Ok(())
+    }
+
+    /// Build the rotated copy at `tmp`; returns its generation.
+    fn write_rotated_copy(&self, tmp: &Path, meta: &HeaderPayload, keep: &[Recipient<'_>]) -> Result<u64> {
+        std::fs::copy(&self.path, tmp)?;
+        let k_new = new_k_master();
+        let has_gen = self.container_id != [0u8; 16];
+        let store = open_store(tmp, k_new.clone(), self.cipher, 0, self.outer_slots, OUTER_ALLOC_SLOT, has_gen)?;
+
+        // Re-encrypt every used slot in place in the copy.
+        let used = self.store.used_slots();
+        for &slot in &used {
+            let plain = zeroize::Zeroizing::new(self.store.read(slot)?);
+            store.write(slot, &plain)?;
+        }
+        let used_set: std::collections::HashSet<u64> = used.into_iter().collect();
+        store.recover_allocation(&used_set, self.store.current_generation())?;
+        store.save_free_list()?;
+
+        // Fresh recipient area: random bytes, then the kept recipients,
+        // bound to a fresh container nonce.
+        let mut nonce = [0u8; 64];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let mut area = vec![0u8; MAX_PASSWORD_SLOTS * PW_SLOT_SIZE + MAX_KEY_SLOTS * KEY_SLOT_SIZE];
+        rand::thread_rng().fill_bytes(&mut area);
+        write_bytes_at(tmp, HEADER_REGION_SIZE, &area)?;
+        let (mut i, mut j) = (0usize, 0usize);
+        for r in keep {
+            match r {
+                Recipient::Password(pw) => {
+                    let slot = encode_password_slot(&k_new, pw, meta.kdf_profile, &nonce, i)?;
+                    write_recipient_slot(tmp, i, &slot)?;
+                    i += 1;
+                }
+                Recipient::PublicKey(pk) => {
+                    let slot = encode_key_slot(&k_new, pk, self.cipher, &nonce, j)?;
+                    write_key_slot_raw(tmp, j, &slot)?;
+                    j += 1;
+                }
+            }
+        }
+        let payload = HeaderPayload {
+            num_password_slots: i as u8,
+            key_slot_mask: ((1u16 << j) - 1) as u8,
+            nonce,
+            ..meta.clone()
+        };
+        write_outer_header(tmp, &k_new, &payload)?;
+        store.sync()?;
+        let new_gen = store.current_generation();
+        drop(store);
+        std::fs::File::open(tmp)?.sync_all()?;
+        Ok(new_gen)
     }
 
     // ── Node I/O ──────────────────────────────────────────────────────────────
@@ -692,6 +797,13 @@ fn dir_block_size(block: &DirectoryBlock) -> Result<usize> {
     rmp_serde::to_vec_named(&VaultNode::Directory(block.clone()))
         .map(|v| v.len())
         .map_err(|e| VnmError::Serialization(e.to_string()))
+}
+
+/// `dir/.name.rotate.tmp` next to the container (same filesystem, so the
+/// final rename is atomic).
+fn rotation_tmp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!(".{name}.rotate.tmp"))
 }
 
 fn label_from(raw: [u8; 64]) -> Option<String> {

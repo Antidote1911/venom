@@ -1,9 +1,11 @@
-//! Format v3 recipient binding.
+//! Format v3 recipient binding and master key rotation.
 
 use vnmcore::container::{CipherAlgorithm, HEADER_REGION_SIZE, PW_SLOT_SIZE};
 use vnmcore::error::VnmError;
-use vnmcore::fs::container::{HiddenVolumeOptions, OpenCredential, VnmContainer};
+use vnmcore::fs::container::{HiddenVolumeOptions, OpenCredential, Recipient, VnmContainer};
 use vnmcore::hybrid_generate;
+use vnmcore::storage::vault_fs::{DirEntry, FileDataBlock};
+use vnmcore::storage::{NodeKind, VaultNode};
 
 const MB: u64 = 1024 * 1024;
 
@@ -20,6 +22,18 @@ fn create(name: &str, hidden: bool) -> std::path::PathBuf {
     VnmContainer::create(&path, b"alice", 8 * MB, CipherAlgorithm::XChaCha20Poly1305,
         "interactive", None, h).unwrap();
     path
+}
+
+fn put(c: &VnmContainer, name: &str, data: &[u8]) {
+    let node = VaultNode::FileData(FileDataBlock { kind: NodeKind::FileData, data: data.to_vec() });
+    let slot = c.write_node(&node).unwrap();
+    c.dir_add(c.root_slot(), DirEntry { name: name.into(), slot, kind: NodeKind::FileData }).unwrap();
+    c.flush().unwrap();
+}
+
+fn get(c: &VnmContainer, name: &str) -> Vec<u8> {
+    let e = c.dir_entries(c.root_slot()).unwrap().into_iter().find(|e| e.name == name).unwrap();
+    match c.read_node(e.slot).unwrap() { VaultNode::FileData(d) => d.data, _ => panic!() }
 }
 
 fn pw(p: &'static [u8]) -> OpenCredential<'static> { OpenCredential::Password(p) }
@@ -88,5 +102,64 @@ fn key_recipients_add_remove_without_moving() {
     assert!(VnmContainer::open(&a, OpenCredential::PrivateKey(&k1)).is_err());
     VnmContainer::open(&a, OpenCredential::PrivateKey(&k2)).unwrap();
     VnmContainer::open(&a, OpenCredential::PrivateKey(&k3)).unwrap();
+    std::fs::remove_file(&a).ok();
+}
+
+#[test]
+fn rotation_revokes_and_keeps_data_and_hidden_volume() {
+    let a = create("rotate", true);
+    let bob_key = hybrid_generate();
+    let carol_key = hybrid_generate();
+    {
+        let c = VnmContainer::open(&a, pw(b"alice")).unwrap();
+        put(&c, "doc", b"outer data");
+        c.add_password_recipient(b"bob").unwrap();
+        c.add_key_recipient(&carol_key.public).unwrap();
+        let h = VnmContainer::open(&a, pw(b"hidden")).unwrap();
+        put(&h, "secret", b"hidden data");
+    }
+    let old_slot0 = {
+        let off = HEADER_REGION_SIZE as usize;
+        std::fs::read(&a).unwrap()[off..off + PW_SLOT_SIZE].to_vec()
+    };
+
+    // Keep alice and a new key for bob; carol and bob's password are revoked.
+    let c = VnmContainer::open(&a, pw(b"alice")).unwrap();
+    c.rotate_master_key(&[Recipient::Password(b"alice"), Recipient::PublicKey(&bob_key.public)]).unwrap();
+
+    assert!(!a.with_file_name(format!(".{}.rotate.tmp", a.file_name().unwrap().to_string_lossy())).exists());
+    let c = VnmContainer::open(&a, pw(b"alice")).unwrap();
+    assert_eq!(get(&c, "doc"), b"outer data");
+    let r = c.list_recipients().unwrap();
+    assert_eq!(r.iter().filter(|r| !r.is_key).count(), 1);
+    assert_eq!(r.iter().filter(|r| r.is_key).count(), 1);
+    drop(c);
+    VnmContainer::open(&a, OpenCredential::PrivateKey(&bob_key)).unwrap();
+    assert!(VnmContainer::open(&a, pw(b"bob")).is_err());
+    assert!(VnmContainer::open(&a, OpenCredential::PrivateKey(&carol_key)).is_err());
+
+    // Putting the old slot back (old K_master wrapped for alice) does not work.
+    let mut raw = std::fs::read(&a).unwrap();
+    let off = HEADER_REGION_SIZE as usize;
+    let new_slot0 = raw[off..off + PW_SLOT_SIZE].to_vec();
+    raw[off..off + PW_SLOT_SIZE].copy_from_slice(&old_slot0);
+    std::fs::write(&a, &raw).unwrap();
+    assert!(VnmContainer::open(&a, pw(b"alice")).is_err());
+    raw[off..off + PW_SLOT_SIZE].copy_from_slice(&new_slot0);
+    std::fs::write(&a, &raw).unwrap();
+
+    let h = VnmContainer::open(&a, pw(b"hidden")).unwrap();
+    assert_eq!(get(&h, "secret"), b"hidden data");
+    std::fs::remove_file(&a).ok();
+}
+
+#[test]
+fn rotation_refuses_empty_recipient_list_and_hidden_volume() {
+    let a = create("rotate_bad", true);
+    let c = VnmContainer::open(&a, pw(b"alice")).unwrap();
+    assert!(c.rotate_master_key(&[]).is_err());
+    VnmContainer::open(&a, pw(b"alice")).unwrap();
+    let h = VnmContainer::open(&a, pw(b"hidden")).unwrap();
+    assert!(h.rotate_master_key(&[Recipient::Password(b"x")]).is_err());
     std::fs::remove_file(&a).ok();
 }

@@ -7,7 +7,7 @@ pub mod rollback;
 pub mod locked_memory;
 
 pub use container::{CipherAlgorithm, KdfParams};
-pub use fs::container::{VnmContainer, OpenCredential, RecipientInfo, HiddenVolumeOptions};
+pub use fs::container::{VnmContainer, OpenCredential, Recipient, RecipientInfo, HiddenVolumeOptions};
 pub use crypto::kem::{Seed as KemSeed, EncapKey as KemEncapKey, generate as kem_generate, ek_from_seed as kem_ek_from_seed};
 pub use crypto::key_file::{
     KeyFileData, KeyPublicData, PubFileData,

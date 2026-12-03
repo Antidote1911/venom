@@ -218,7 +218,7 @@ impl SlotStore {
     // ── Merkle helpers ────────────────────────────────────────────────────────
 
     /// Return sorted ascending list of used data slots (excluding the alloc slot).
-    fn used_slots(&self) -> Vec<u64> {
+    pub(crate) fn used_slots(&self) -> Vec<u64> {
         let free_set: std::collections::HashSet<u64> = self.free.lock().unwrap().iter().copied().collect();
         (self.slot_start..self.slot_limit)
             .filter(|&s| s != self.alloc_slot && !free_set.contains(&s) && !self.is_reserved(s))
