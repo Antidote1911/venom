@@ -31,6 +31,7 @@
 //!   [8..]    bitmap
 
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -40,7 +41,7 @@ use crate::locked_memory::LockedMemory;
 use crate::{Result, VnmError};
 use crate::container::{CipherAlgorithm, DATA_AREA_OFFSET, SLOT_SIZE};
 use crate::crypto::{open, seal, seal_overhead};
-use crate::storage::merkle::compute_merkle_root;
+use crate::storage::merkle::{leaf_hash, read_leaf, root_from_leaves};
 
 /// Maximum plaintext bytes that fit in one slot, whatever the cipher.
 /// SLOT_SIZE minus the encrypted 4-byte length minus the worst-case sealed
@@ -64,6 +65,9 @@ pub struct SlotStore {
     cached_merkle_root: Mutex<[u8; 32]>,
     /// Set whenever a slot is written or wiped; cleared after `update_merkle_root()`.
     merkle_dirty: AtomicBool,
+    /// Merkle leaf of every data slot written or verified this session,
+    /// keyed by slot index (the alloc slot is never a leaf).
+    leaves: Mutex<BTreeMap<u64, [u8; 32]>>,
     /// Slots that must never be allocated nor counted as used, and that are
     /// persisted as free: the hidden volume, in protected mode.  In memory only.
     reserved: Mutex<Option<(u64, u64)>>,
@@ -91,6 +95,7 @@ impl SlotStore {
             has_generation,
             cached_merkle_root: Mutex::new([0u8; 32]),
             merkle_dirty: AtomicBool::new(false),
+            leaves: Mutex::new(BTreeMap::new()),
             reserved: Mutex::new(None),
         }
     }
@@ -133,6 +138,9 @@ impl SlotStore {
             f.seek(SeekFrom::Start(Self::slot_offset(slot)))?;
             f.write_all(&buf)?;
         }
+        if slot != self.alloc_slot {
+            self.leaves.lock().unwrap().insert(slot, leaf_hash(slot, &buf));
+        }
         self.merkle_dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -168,6 +176,7 @@ impl SlotStore {
             f.seek(SeekFrom::Start(Self::slot_offset(slot)))?;
             f.write_all(&buf)?;
         }
+        self.leaves.lock().unwrap().remove(&slot);
         self.merkle_dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -195,6 +204,7 @@ impl SlotStore {
     /// returned: its old ciphertext may still be on disk.
     pub fn free_slot(&self, slot: u64) -> Result<()> {
         let wiped = self.wipe(slot);
+        self.leaves.lock().unwrap().remove(&slot);
         let mut free = self.free.lock().unwrap();
         let pos = free.partition_point(|&s| s > slot);
         free.insert(pos, slot);
@@ -215,17 +225,41 @@ impl SlotStore {
             .collect()
     }
 
-    /// Read all used slots from disk, compute BLAKE3 Merkle root, cache it.
-    /// Sets `merkle_dirty = false` on success.
-    pub fn update_merkle_root(&self) -> Result<()> {
+    /// Leaves of all used slots, in slot order.  Leaves already in memory are
+    /// reused; a used slot without one (never written nor verified this
+    /// session) is read from disk.  Stale leaves are dropped.
+    fn current_leaves(&self) -> Result<Vec<[u8; 32]>> {
         let used = self.used_slots();
-        let root = {
-            let mut f = self.file.lock().unwrap();
-            compute_merkle_root(&mut *f, &used)?
-        };
+        let used_set: HashSet<u64> = used.iter().copied().collect();
+        let mut leaves = self.leaves.lock().unwrap();
+        leaves.retain(|s, _| used_set.contains(s));
+        let mut out = Vec::with_capacity(used.len());
+        for slot in used {
+            let leaf = match leaves.get(&slot) {
+                Some(l) => *l,
+                None => {
+                    let l = read_leaf(&mut *self.file.lock().unwrap(), slot)?;
+                    leaves.insert(slot, l);
+                    l
+                }
+            };
+            out.push(leaf);
+        }
+        Ok(out)
+    }
+
+    /// Recompute the Merkle root from the in-memory leaves (no disk read for
+    /// slots written or verified this session) and cache it.
+    pub fn update_merkle_root(&self) -> Result<()> {
+        let root = root_from_leaves(self.current_leaves()?);
         *self.cached_merkle_root.lock().unwrap() = root;
         self.merkle_dirty.store(false, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The Merkle root as last computed (what the next save will store).
+    pub fn merkle_root(&self) -> [u8; 32] {
+        *self.cached_merkle_root.lock().unwrap()
     }
 
     /// Returns true if `merkle_dirty` is set (a slot was written or wiped since last update).
@@ -235,8 +269,14 @@ impl SlotStore {
 
     // ── Free list persistence ─────────────────────────────────────────────────
 
-    /// Load the allocation state from disk into the in-memory free list.
-    /// For containers with a stored non-zero Merkle root, verifies integrity.
+    /// Load the allocation state from disk into the in-memory free list,
+    /// read every used slot once to fill the Merkle leaves, and check the
+    /// stored root.
+    ///
+    /// An unreadable allocation block (e.g. torn write during a power cut)
+    /// returns `AllocationBlockCorrupted`: treating every slot as free would
+    /// let the next writes destroy the data.  `VnmContainer::open_recover`
+    /// rebuilds it from the directory tree.
     pub fn load_free_list(&self) -> Result<()> {
         let min_len = if self.has_generation { ALLOC_HEADER_LEN } else { 8 };
         match self.read(self.alloc_slot) {
@@ -264,23 +304,30 @@ impl SlotStore {
                 list.sort_unstable_by(|a, b| b.cmp(a));
                 *self.free.lock().unwrap() = list;
 
-                // Verify Merkle root if it was stored (non-zero root = was computed at least once)
-                if self.has_generation && stored_root != [0u8; 32] {
-                    let used = self.used_slots();
-                    let computed = {
-                        let mut f = self.file.lock().unwrap();
-                        compute_merkle_root(&mut *f, &used)?
-                    };
-                    if computed != stored_root {
-                        return Err(VnmError::MerkleIntegrityFailure);
-                    }
+                // Fill the leaves (reads every used slot once) and verify the
+                // stored root if there is one (zero = never computed).
+                let computed = root_from_leaves(self.current_leaves()?);
+                if self.has_generation && stored_root != [0u8; 32] && computed != stored_root {
+                    return Err(VnmError::MerkleIntegrityFailure);
                 }
+                *self.cached_merkle_root.lock().unwrap() = computed;
             }
-            _ => {
-                self.rebuild_free_list();
-            }
+            _ => return Err(VnmError::AllocationBlockCorrupted),
         }
         Ok(())
+    }
+
+    /// Recovery: rebuild the free list from the set of slots actually in use
+    /// (found by walking the directory tree), compute a fresh Merkle root,
+    /// and continue the generation from `generation`.
+    pub fn recover_allocation(&self, used: &HashSet<u64>, generation: u64) -> Result<()> {
+        let mut list: Vec<u64> = (self.slot_start..self.slot_limit)
+            .filter(|s| *s != self.alloc_slot && !used.contains(s))
+            .collect();
+        list.sort_unstable_by(|a, b| b.cmp(a));
+        *self.free.lock().unwrap() = list;
+        self.generation.store(generation, Ordering::Relaxed);
+        self.update_merkle_root()
     }
 
     /// Persist the in-memory free list, generation counter, and cached Merkle root.
@@ -325,8 +372,11 @@ impl SlotStore {
         *self.free.lock().unwrap() = list;
     }
 
-    pub fn flush_file(&self) -> Result<()> {
-        self.file.lock().unwrap().flush()?;
+    /// Push written data to the storage device (fsync of data + size).
+    pub fn sync(&self) -> Result<()> {
+        let f = self.file.lock().unwrap();
+        (&*f).flush()?;
+        f.sync_data()?;
         Ok(())
     }
 }

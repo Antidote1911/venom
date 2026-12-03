@@ -242,7 +242,12 @@ pub mod driver {
         pub(crate) inodes:      RwLock<InodeMap>,
         pub(crate) open_files:  HashMap<u64, OpenFile>,
         next_fh: u64,
+        /// When the volume state (bitmap, Merkle root) was last persisted.
+        last_checkpoint: std::time::Instant,
     }
+
+    /// Minimum delay between two checkpoints triggered by file closes.
+    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
     impl VenomFuse {
         pub fn new(container: Arc<VnmContainer>) -> Self {
@@ -252,6 +257,7 @@ pub mod driver {
                 inodes:     RwLock::new(InodeMap::new(root_slot)),
                 open_files: HashMap::new(),
                 next_fh:    1,
+                last_checkpoint: std::time::Instant::now(),
             }
         }
 
@@ -552,9 +558,23 @@ pub mod driver {
 
         pub fn op_flush(&mut self, fh: u64)   -> Result<(), i32> { self.flush_fh(fh) }
         pub fn op_release(&mut self, fh: u64) -> Result<(), i32> {
-            self.flush_fh(fh)?;
+            let flushed = self.flush_fh(fh);
             self.open_files.remove(&fh);
+            flushed?;
+            // Persist bitmap + Merkle root now and then, so that a crash of
+            // this process does not leave a volume whose stored state no
+            // longer matches its slots.
+            if self.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                self.op_checkpoint(false)?;
+            }
             Ok(())
+        }
+
+        /// Persist the volume state; `durable` adds the fsyncs (fsync(2)).
+        pub fn op_checkpoint(&mut self, durable: bool) -> Result<(), i32> {
+            let r = if durable { self.container.flush() } else { self.container.checkpoint() };
+            self.last_checkpoint = std::time::Instant::now();
+            r.map_err(|_| EIO)
         }
 
         pub fn op_read(&mut self, _ino: u64, fh: u64, offset: i64, size: u32) -> Result<Vec<u8>, i32> {
@@ -805,7 +825,10 @@ pub mod driver {
         }
 
         fn fsync(&mut self, _req: &Request, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
-            match self.op_flush(fh) { Ok(_) => reply.ok(), Err(e) => reply.error(e) }
+            match self.op_flush(fh).and_then(|_| self.op_checkpoint(true)) {
+                Ok(_)  => reply.ok(),
+                Err(e) => reply.error(e),
+            }
         }
 
         fn read(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyData) {

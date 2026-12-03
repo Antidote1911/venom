@@ -242,7 +242,24 @@ impl VnmContainer {
     // ── Open ──────────────────────────────────────────────────────────────────
 
     pub fn open(path: impl AsRef<Path>, credential: OpenCredential<'_>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_inner(path.as_ref(), credential, false)
+    }
+
+    /// Like `open`, but repairs the volume after a crash instead of failing
+    /// when the allocation block is unreadable (torn write) or the Merkle
+    /// root no longer matches (writes after the last checkpoint): the
+    /// allocation is rebuilt from the directory tree — every slot reachable
+    /// from the root is kept, everything else becomes free — the Merkle root
+    /// is recomputed and the repaired state is written back immediately.
+    ///
+    /// This accepts the volume as it is on disk: a slot replaced by an
+    /// attacker would also be accepted (its AEAD still has to verify).  Use
+    /// it only after a crash, never as the normal way to open.
+    pub fn open_recover(path: impl AsRef<Path>, credential: OpenCredential<'_>) -> Result<Self> {
+        Self::open_inner(path.as_ref(), credential, true)
+    }
+
+    fn open_inner(path: &Path, credential: OpenCredential<'_>, recover: bool) -> Result<Self> {
         if !path.exists() { return Err(VnmError::ContainerNotFound(path.display().to_string())); }
         let file_size = std::fs::metadata(path)?.len();
 
@@ -252,11 +269,11 @@ impl VnmContainer {
                 "format v1 container: no longer supported, copy its files into a new container".into()));
         }
 
-        if let Some(c) = Self::try_open_outer(path, file_size, &raw_0, &credential)? {
+        if let Some(c) = Self::try_open_outer(path, file_size, &raw_0, &credential, recover)? {
             return Ok(c);
         }
         if let OpenCredential::Password(pw) = &credential {
-            if let Some(c) = Self::try_open_hidden(path, file_size, pw)? {
+            if let Some(c) = Self::try_open_hidden(path, file_size, pw, recover)? {
                 return Ok(c);
             }
         }
@@ -281,7 +298,7 @@ impl VnmContainer {
         if is_v1_header(&raw_0) {
             return Err(VnmError::InvalidFormat("format v1 container: no longer supported".into()));
         }
-        let outer = Self::try_open_outer(path, file_size, &raw_0, &credential)?
+        let outer = Self::try_open_outer(path, file_size, &raw_0, &credential, false)?
             .ok_or(VnmError::AuthenticationFailed)?;
         let (_, meta) = find_hidden_header(path, file_size, hidden_password)
             .ok_or(VnmError::HiddenVolumeNotFound)?;
@@ -302,6 +319,7 @@ impl VnmContainer {
 
     fn try_open_outer(
         path: &Path, file_size: u64, raw_0: &[u8; 512], credential: &OpenCredential<'_>,
+        recover: bool,
     ) -> Result<Option<Self>> {
         let backup_off = file_size.saturating_sub(TAIL_SIZE);
 
@@ -332,10 +350,7 @@ impl VnmContainer {
                 let Ok(meta) = decode_header(&raw, &k, cipher, false) else { continue };
                 let has_gen = meta.container_id != [0u8; 16];
                 let store = open_store(path, k.clone(), meta.cipher, 0, meta.outer_slots, OUTER_ALLOC_SLOT, has_gen)?;
-                store.load_free_list()?;
-                if has_gen {
-                    RollbackState::load().check(&meta.container_id, store.current_generation())?;
-                }
+                let loaded = store.load_free_list();
                 return Ok(Some(VnmContainer {
                     root_slot:    meta.root_slot,
                     is_hidden:    false,
@@ -348,22 +363,70 @@ impl VnmContainer {
                     store,
                     path:         path.to_path_buf(),
                     container_id: meta.container_id,
-                }));
+                }.finish_load(loaded, recover)?));
             }
         }
         Ok(None)
     }
 
-    fn try_open_hidden(path: &Path, file_size: u64, pw: &[u8]) -> Result<Option<Self>> {
+    /// Second half of opening a volume: rollback check after a successful
+    /// allocation load, or repair from the tree when allowed.
+    fn finish_load(self, loaded: Result<()>, recover: bool) -> Result<Self> {
+        match loaded {
+            Ok(()) => {
+                if self.container_id != [0u8; 16] {
+                    RollbackState::load().check(&self.container_id, self.store.current_generation())?;
+                }
+            }
+            Err(VnmError::AllocationBlockCorrupted | VnmError::MerkleIntegrityFailure) if recover => {
+                self.rebuild_allocation()?
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(self)
+    }
+
+    /// Rebuild the allocation block from the slots reachable from the root,
+    /// then persist it.
+    fn rebuild_allocation(&self) -> Result<()> {
+        let mut used = std::collections::HashSet::new();
+        self.collect_used(self.root_slot, &mut used);
+        let generation = RollbackState::load().last_generation(&self.container_id).unwrap_or(0)
+            .max(self.store.current_generation());
+        self.store.recover_allocation(&used, generation)?;
+        self.flush()
+    }
+
+    /// Mark `slot` and everything reachable from it as used.  Unreadable
+    /// slots are kept as used (never handed out again) but not followed.
+    fn collect_used(&self, slot: u64, used: &mut std::collections::HashSet<u64>) {
+        if slot < self.store.slot_start || slot >= self.store.slot_limit || !used.insert(slot) {
+            return;
+        }
+        match self.read_node(slot) {
+            Ok(VaultNode::Directory(d)) => {
+                for e in &d.entries { self.collect_used(e.slot, used); }
+                if let Some(n) = d.next { self.collect_used(n, used); }
+            }
+            Ok(VaultNode::File(f)) => {
+                for &id in &f.data_slots { self.collect_used(id, used); }
+                if let Some(n) = f.index_chain { self.collect_used(n, used); }
+            }
+            Ok(VaultNode::FileIndex(fi)) => {
+                for &id in &fi.slot_ids { self.collect_used(id, used); }
+                if let Some(n) = fi.next_index { self.collect_used(n, used); }
+            }
+            Ok(VaultNode::FileData(_)) | Err(_) => {}
+        }
+    }
+
+    fn try_open_hidden(path: &Path, file_size: u64, pw: &[u8], recover: bool) -> Result<Option<Self>> {
         let Some((k, meta)) = find_hidden_header(path, file_size, pw) else { return Ok(None) };
         let hid_start = meta.hidden_start;
         let hid_end   = hid_start + meta.outer_slots;
         let has_gen   = meta.container_id != [0u8; 16];
         let store = open_store(path, k.clone(), meta.cipher, hid_start, hid_end, hid_end - 1, has_gen)?;
-        store.load_free_list()?;
-        if has_gen {
-            RollbackState::load().check(&meta.container_id, store.current_generation())?;
-        }
+        let loaded = store.load_free_list();
         Ok(Some(VnmContainer {
             root_slot:    meta.root_slot,
             is_hidden:    true,
@@ -376,7 +439,7 @@ impl VnmContainer {
             store,
             path:         path.to_path_buf(),
             container_id: meta.container_id,
-        }))
+        }.finish_load(loaded, recover)?))
     }
 
     // ── Recipients ────────────────────────────────────────────────────────────
@@ -551,13 +614,33 @@ impl VnmContainer {
     pub fn root_slot(&self) -> u64 { self.root_slot }
     pub fn path(&self) -> &Path { &self.path }
 
+    /// Persist the volume state: Merkle root, allocation bitmap, generation.
+    ///
+    /// The allocation block is the commit point, so the order is: data slots
+    /// reach the disk (fsync), then the allocation block is written, then
+    /// fsync again.  A power cut before the second fsync leaves either the
+    /// old or the new allocation block, or a torn one, which is detected at
+    /// the next mount (`AllocationBlockCorrupted`) and repaired by
+    /// `open_recover`.
     pub fn flush(&self) -> Result<()> {
-        // Recompute Merkle root if any slot was written or wiped since last computation.
+        self.persist(true)
+    }
+
+    /// Same as `flush` without the fsyncs: the state is in the kernel page
+    /// cache, so it survives a crash of this process (not a power cut).
+    /// Cheap enough to call after each file close.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.persist(false)
+    }
+
+    fn persist(&self, durable: bool) -> Result<()> {
+        // Root from in-memory leaves: no disk read for slots written this session.
         if self.store.is_merkle_dirty() {
             self.store.update_merkle_root()?;
         }
+        if durable { self.store.sync()?; }
         self.store.save_free_list()?;
-        self.store.flush_file()?;
+        if durable { self.store.sync()?; }
         // Persist updated generation to anti-rollback state (no-op for legacy containers)
         if self.container_id != [0u8; 16] {
             RollbackState::load().update(&self.container_id, self.store.current_generation())?;

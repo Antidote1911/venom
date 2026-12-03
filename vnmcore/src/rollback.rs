@@ -64,6 +64,11 @@ impl RollbackState {
         Ok(())
     }
 
+    /// Last generation seen for this container, if any.
+    pub fn last_generation(&self, container_id: &[u8; 16]) -> Option<u64> {
+        self.entries.get(&hex::encode(container_id)).copied()
+    }
+
     /// Update the stored generation and persist to disk.
     pub fn update(&mut self, container_id: &[u8; 16], gen: u64) -> Result<()> {
         let key = hex::encode(container_id);

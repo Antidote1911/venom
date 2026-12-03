@@ -14,6 +14,9 @@ pub enum VnmError {
     #[error("Slot not found: {0}")]
     SlotNotFound(u64),
 
+    #[error("Allocation block unreadable (interrupted write?) — open with recovery to rebuild it from the directory tree")]
+    AllocationBlockCorrupted,
+
     #[error("No hidden volume opens with this password")]
     HiddenVolumeNotFound,
 
