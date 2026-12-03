@@ -22,9 +22,18 @@ if(NOT DEFINED VNM_LIB_DIR)
 endif()
 set(VNM_INCLUDE_DIR "${VNMCORE_WORKSPACE}/vnmcore-ffi/include")
 
+if(WIN32)
+    set(VNM_FFI_LIB "${VNM_LIB_DIR}/vnmcore_ffi.lib")
+else()
+    set(VNM_FFI_LIB "${VNM_LIB_DIR}/libvnmcore_ffi.a")
+endif()
+
+# Always runs (cargo decides what to rebuild). BYPRODUCTS tells Ninja that
+# this target produces the library, so a clean checkout builds.
 add_custom_target(vnmcore_ffi_build
     COMMAND cargo build --release -p vnmcore-ffi
     WORKING_DIRECTORY "${VNMCORE_WORKSPACE}"
+    BYPRODUCTS "${VNM_FFI_LIB}"
     COMMENT "Building vnmcore-ffi (Rust)"
 )
 
@@ -52,18 +61,18 @@ if(UNIX AND NOT APPLE)
     # fuser talks to /dev/fuse through fusermount3: no libfuse to link.
     target_link_libraries(venom-qt PRIVATE
         Qt6::Core Qt6::Widgets Qt6::Concurrent
-        "${VNM_LIB_DIR}/libvnmcore_ffi.a"
+        "${VNM_FFI_LIB}"
         dl pthread m
     )
 elseif(APPLE)
     target_link_libraries(venom-qt PRIVATE
         Qt6::Core Qt6::Widgets Qt6::Concurrent
-        "${VNM_LIB_DIR}/libvnmcore_ffi.a"
+        "${VNM_FFI_LIB}"
     )
 elseif(WIN32)
     target_link_libraries(venom-qt PRIVATE
         Qt6::Core Qt6::Widgets Qt6::Concurrent
-        "${VNM_LIB_DIR}/vnmcore_ffi.lib"
+        "${VNM_FFI_LIB}"
         ws2_32 userenv bcrypt ntdll
     )
 endif()
