@@ -27,7 +27,8 @@ viennent de la lecture du code et restent à tester.
   Vérifié aussi en vrai montage FUSE (copie 64 Mo, 1 500 fichiers,
   démontage/remontage).
 - [ ] La suite de tests en debug prend ~4 min (40 Mo en Triple non
-  optimisé). Piste : `[profile.dev.package."*"] opt-level = 3`.
+  optimisé). Piste : `[profile.dev.package."*"] opt-level = 3`. La CI
+  contourne le problème en lançant les tests en release.
 
 ## 2. Volume caché détectable sans mot de passe (priorité haute) — FAIT
 
@@ -50,8 +51,8 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
 - [x] SECURITY.md, README, FORMAT.md, STATUS.md mis à jour.
 - [x] Tests `tests/deniability_tests.rs` (8) : taille, capacité annoncée,
   absence de marqueur, entropie de chaque slot, mode protégé.
-- [ ] GUI/FFI : ni création de volume caché ni montage protégé ne sont
-  exposés.
+- [x] GUI/FFI : ni création de volume caché ni montage protégé ne sont
+  exposés. → Fait en section 5.
 - [ ] `rollback.json` garde l'identifiant du volume caché après son montage :
   trace locale de son existence.
 
@@ -81,7 +82,8 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
   Jusqu'à 8 + 2 au pire ; acceptable.
 - [ ] Écriture des slots en place : un plantage au milieu d'un slot le rend
   illisible. Copie sur écriture à envisager (grosse refonte).
-- [ ] `open_recover` non exposé dans la GUI / le FFI.
+- [x] `open_recover` non exposé dans la GUI / le FFI. → Fait en section 5
+  (option « Repair » au montage, `vnm_container_open_ex(recover)`).
 
 ## 4. Sécurité
 
@@ -164,14 +166,23 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
   constantes en temps, dans la chaîne RustCrypto), `curve25519-dalek` 4.1.3
   (→ `x25519-dalek` 3), `fuser` 0.14 unsound (→ 0.19, adaptateur porté),
   `anyhow` unsound, `chacha20` / `der` yanked.
+- [x] Premier passage de la CI : la compilation Qt échouait (libfuse3 exigé
+  par CMake alors que fuser 0.19 n'en a plus besoin ; bibliothèque Rust non
+  déclarée comme produite par l'étape cargo, donc introuvable pour Ninja
+  sur un dépôt neuf). Corrigé ; `actions/checkout` v5. Les quatre jobs
+  passent.
 
-## Ordre conseillé
+## Bilan
 
-1. Section 1 (gros fichiers, gros dossiers) : c'est ce qui casse à l'usage.
-2. Section 2 (volume caché).
-3. Section 3 (Merkle incrémental, `fsync`, écritures atomiques).
-4. Section 4 (rotation de `K_master`, AAD liées, effacement mémoire).
-5. Sections 5 et 6.
+Les six sections de la revue sont traitées (commits du 3 décembre 2026,
+format v3, CI verte). Restent ouverts, du plus important au moins important :
 
-Les étapes 1 à 4 changent le format sur disque : les regrouper dans une
-seule version de format (v2), avec lecture des conteneurs v1 pour migrer.
+1. **Écriture des slots en place** (section 3) : un plantage au milieu d'une
+   écriture rend le slot illisible. Demande une copie sur écriture (grosse
+   refonte du format).
+2. **`rollback.json` garde l'identifiant du volume caché** (section 2) après
+   son montage : trace locale de son existence.
+3. **WinFSP jamais exécuté sous Windows** (section 5) : compile et passe
+   clippy, aucun montage réel testé.
+4. **Tests lents en debug** (section 1) : la CI les lance en release ; en
+   local, `[profile.dev.package."*"] opt-level = 3` reste à essayer.

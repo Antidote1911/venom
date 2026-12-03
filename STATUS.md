@@ -290,8 +290,11 @@ container.read_node / write_node / update_node / free_node / flush
 
 ### Testing & CI
 
-- [x] GitHub Actions CI (`.github/workflows/ci.yml`): Linux build + tests + clippy
-  `-D warnings`, Windows clippy of the WinFSP driver, Qt GUI build, `cargo audit --deny warnings`
+- [x] GitHub Actions CI (`.github/workflows/ci.yml`), passing on every push to `master`:
+  - Linux: build, 77 tests (release), clippy `-D warnings`
+  - Windows: clippy of the WinFSP driver (pre-generated bindings, does not link)
+  - Qt GUI: build from a clean checkout (Ninja)
+  - `cargo audit --deny warnings` (one justified ignore in `.cargo/audit.toml`)
 - [ ] Property-based tests, FUSE smoke test in CI, benchmarks
 
 ### Distribution
@@ -304,7 +307,7 @@ container.read_node / write_node / update_node / free_node / flush
 
 1. **Single-process mount (Unix)** — `SIGSEGV` kills the FUSE thread; dirty data lost.
 2. **Owner-only mounts** — `AllowOther` removed; other users cannot access mountpoint.
-3. **Full-file RAM loading** — entire files decrypted on `open()`. 500 MB → 500 MB RSS.
+3. **Per-file cache** — up to ~7.7 MB of decrypted chunks per open file (LRU, 256 × 30 KB).
 4. **Password copies inside Qt** — fields and our copies are wiped, but Qt may keep internal copies (undo buffer, reallocations).
 5. **Plaintext paths in config** — container locations visible in the config directory.
 6. **`.goutputstream-*` residues** — fixed with `FOPEN_DIRECT_IO`; clean:
@@ -316,3 +319,7 @@ container.read_node / write_node / update_node / free_node / flush
    protection for any key that may be stored on a shared or backed-up volume.
 10. **Recipient management requires re-open** — `K_master` not kept in mount state;
     adding/removing recipients requires entering the password again.
+11. **Hidden volume trace in `rollback.json`** — mounting the hidden volume stores its
+    identifier and generation in the local anti-rollback file.
+12. **Debug tests are slow** (~4 min: Argon2id and 40 MB Triple writes unoptimized);
+    run `cargo test --release`, as CI does.
