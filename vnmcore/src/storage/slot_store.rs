@@ -35,9 +35,10 @@ use crate::container::{CipherAlgorithm, DATA_AREA_OFFSET, SLOT_SIZE};
 use crate::crypto::{decrypt_block, encrypt_block};
 use crate::storage::merkle::compute_merkle_root;
 
-/// Maximum bytes available for user data in a slot (payload capacity).
-/// SLOT_SIZE minus the VNMB block overhead (magic 4 + version 4 + nonce 12 + tag 16 = 36).
-pub const SLOT_PAYLOAD_CAPACITY: usize = SLOT_SIZE - 36;
+/// Maximum plaintext bytes that fit in one slot, whatever the cipher.
+/// SLOT_SIZE minus the 4-byte length prefix minus the worst-case VNMB
+/// overhead (Triple: 111 bytes; single ciphers: 48).
+pub const SLOT_PAYLOAD_CAPACITY: usize = SLOT_SIZE - 4 - 111;
 
 /// Byte size of the generation + merkle prefix in the alloc block (has_generation = true).
 const ALLOC_HEADER_LEN: usize = 8 + 8 + 32; // n + gen + merkle_root

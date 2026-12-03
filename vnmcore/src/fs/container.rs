@@ -36,7 +36,7 @@ use crate::container::{
 };
 use crate::crypto::hybrid_kem::{HybridPublicKey, HybridPrivateKey};
 use crate::storage::{SlotStore, VaultNode, NodeKind};
-use crate::storage::vault_fs::DirectoryBlock;
+use crate::storage::vault_fs::{DirEntry, DirectoryBlock, DIR_BLOCK_BUDGET};
 use crate::container::header::HeaderPayload;
 
 const OUTER_ALLOC_SLOT: u64 = 0;
@@ -496,6 +496,80 @@ impl VnmContainer {
         self.store.write(slot, &payload)
     }
     pub fn free_node(&self, slot: u64) { self.store.free_slot(slot); }
+
+    // ── Directories (chain of DirectoryBlocks) ────────────────────────────────
+
+    /// Read every block of the directory whose first block is at `slot`.
+    fn dir_chain(&self, slot: u64) -> Result<Vec<(u64, DirectoryBlock)>> {
+        let mut chain = Vec::new();
+        let mut seen  = std::collections::HashSet::new();
+        let mut cur   = Some(slot);
+        while let Some(s) = cur {
+            if !seen.insert(s) {
+                return Err(VnmError::CorruptedSlot(s, "directory chain loops".into()));
+            }
+            match self.read_node(s)? {
+                VaultNode::Directory(d) => { cur = d.next; chain.push((s, d)); }
+                _ if s == slot => return Err(VnmError::NotADirectory(s)),
+                _ => return Err(VnmError::CorruptedSlot(s, "expected directory block".into())),
+            }
+        }
+        Ok(chain)
+    }
+
+    /// All entries of the directory at `slot`, across its whole chain.
+    pub fn dir_entries(&self, slot: u64) -> Result<Vec<DirEntry>> {
+        Ok(self.dir_chain(slot)?.into_iter().flat_map(|(_, d)| d.entries).collect())
+    }
+
+    /// Append `entry` to the directory at `slot`.  Does not check for
+    /// duplicates: the caller decides how names compare.
+    pub fn dir_add(&self, slot: u64, entry: DirEntry) -> Result<()> {
+        let mut chain = self.dir_chain(slot)?;
+        let (last_slot, last) = chain.last_mut().expect("chain has a first block");
+        last.entries.push(entry);
+        if dir_block_size(last)? <= DIR_BLOCK_BUDGET {
+            return self.update_node(*last_slot, &VaultNode::Directory(last.clone()));
+        }
+        // Last block is full: move the entry to a new block linked after it.
+        let entry = last.entries.pop().unwrap();
+        let new_block = DirectoryBlock { kind: NodeKind::Directory, entries: vec![entry], next: None };
+        let new_slot = self.write_node(&VaultNode::Directory(new_block))?;
+        last.next = Some(new_slot);
+        if let Err(e) = self.update_node(*last_slot, &VaultNode::Directory(last.clone())) {
+            self.free_node(new_slot);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Remove the first entry matching `pred` from the directory at `slot`.
+    /// A block other than the first that becomes empty is unlinked and freed.
+    pub fn dir_remove(&self, slot: u64, pred: impl Fn(&DirEntry) -> bool) -> Result<Option<DirEntry>> {
+        let mut chain = self.dir_chain(slot)?;
+        for i in 0..chain.len() {
+            let Some(pos) = chain[i].1.entries.iter().position(&pred) else { continue };
+            let removed = chain[i].1.entries.remove(pos);
+            if chain[i].1.entries.is_empty() && i > 0 {
+                let (empty_slot, empty) = chain.remove(i);
+                let (prev_slot, prev)   = &mut chain[i - 1];
+                prev.next = empty.next;
+                self.update_node(*prev_slot, &VaultNode::Directory(prev.clone()))?;
+                self.free_node(empty_slot);
+            } else {
+                let (s, d) = &chain[i];
+                self.update_node(*s, &VaultNode::Directory(d.clone()))?;
+            }
+            return Ok(Some(removed));
+        }
+        Ok(None)
+    }
+
+    /// Free every block of the directory at `slot`, the first one included.
+    pub fn dir_free(&self, slot: u64) -> Result<()> {
+        for (s, _) in self.dir_chain(slot)? { self.free_node(s); }
+        Ok(())
+    }
     pub fn root_slot(&self) -> u64 { self.root_slot }
     pub fn path(&self) -> &Path { &self.path }
 
@@ -555,9 +629,15 @@ fn read_512_at(path: &Path, offset: u64) -> Result<[u8; 512]> {
 }
 
 fn write_empty_dir(store: &SlotStore, slot: u64) -> Result<()> {
-    let node = VaultNode::Directory(DirectoryBlock { kind: NodeKind::Directory, entries: vec![] });
+    let node = VaultNode::Directory(DirectoryBlock::empty());
     let data = rmp_serde::to_vec_named(&node).map_err(|e| VnmError::Serialization(e.to_string()))?;
     store.write(slot, &data)
+}
+
+fn dir_block_size(block: &DirectoryBlock) -> Result<usize> {
+    rmp_serde::to_vec_named(&VaultNode::Directory(block.clone()))
+        .map(|v| v.len())
+        .map_err(|e| VnmError::Serialization(e.to_string()))
 }
 
 fn label_from(raw: [u8; 64]) -> Option<String> {

@@ -10,6 +10,10 @@ pub const MAX_DIRECT_SLOTS: usize = 4_000;
 /// Max slot ids per FileIndexBlock (fills ~32 KB payload / 8 bytes each).
 pub const MAX_INDEX_SLOTS: usize = 4_080;
 
+/// Serialized-size budget for one DirectoryBlock, kept under
+/// SLOT_PAYLOAD_CAPACITY with a margin for the `next` field.
+pub const DIR_BLOCK_BUDGET: usize = super::slot_store::SLOT_PAYLOAD_CAPACITY - 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -26,10 +30,21 @@ pub struct DirEntry {
     pub kind: NodeKind,
 }
 
+/// One block of a directory.  A directory is a chain of blocks: the first
+/// lives at the directory's own slot (its identity), the rest are linked
+/// through `next`.  Old single-block directories have no `next` field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryBlock {
     pub kind:    NodeKind,
     pub entries: Vec<DirEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next:    Option<u64>,
+}
+
+impl DirectoryBlock {
+    pub fn empty() -> Self {
+        Self { kind: NodeKind::Directory, entries: vec![], next: None }
+    }
 }
 
 /// Head slot of a file.

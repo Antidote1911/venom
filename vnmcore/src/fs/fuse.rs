@@ -259,27 +259,25 @@ pub mod driver {
 
         // ── Directory helpers ─────────────────────────────────────────────────
 
-        fn read_dir_block(&self, slot: u64) -> Result<DirectoryBlock, i32> {
-            match self.container.read_node(slot) {
-                Ok(VaultNode::Directory(d)) => Ok(d),
-                Ok(_)  => Err(ENOTDIR),
-                Err(_) => Err(EIO),
-            }
+        fn dir_entries(&self, slot: u64) -> Result<Vec<DirEntry>, i32> {
+            self.container.dir_entries(slot).map_err(|e| match e {
+                VnmError::NotADirectory(_) => ENOTDIR,
+                _ => EIO,
+            })
         }
 
         fn dir_add_entry(&self, parent_slot: u64, entry: DirEntry) -> Result<(), i32> {
-            let mut dir = self.read_dir_block(parent_slot)?;
-            if dir.entries.iter().any(|e| e.name == entry.name) { return Err(EEXIST); }
-            dir.entries.push(entry);
-            self.container.update_node(parent_slot, &VaultNode::Directory(dir)).map_err(|_| EIO)
+            if self.dir_entries(parent_slot)?.iter().any(|e| e.name == entry.name) { return Err(EEXIST); }
+            self.container.dir_add(parent_slot, entry).map_err(|_| EIO)
         }
 
         fn dir_remove_entry(&self, parent_slot: u64, name: &str) -> Result<u64, i32> {
-            let mut dir = self.read_dir_block(parent_slot)?;
-            let pos = dir.entries.iter().position(|e| e.name == name).ok_or(ENOENT)?;
-            let removed = dir.entries.remove(pos).slot;
-            self.container.update_node(parent_slot, &VaultNode::Directory(dir)).map_err(|_| EIO)?;
-            Ok(removed)
+            match self.container.dir_remove(parent_slot, |e| e.name == name) {
+                Ok(Some(e)) => Ok(e.slot),
+                Ok(None)    => Err(ENOENT),
+                Err(VnmError::NotADirectory(_)) => Err(ENOTDIR),
+                Err(_)      => Err(EIO),
+            }
         }
 
         // ── Flush helpers ─────────────────────────────────────────────────────
@@ -423,9 +421,8 @@ pub mod driver {
 
         pub fn op_lookup(&mut self, parent: u64, name: &str) -> Result<(u64, VaultNode), i32> {
             let p_slot = self.slot_of_ino(parent).ok_or(ENOENT)?;
-            let dir    = self.read_dir_block(p_slot)?;
-            let entry  = dir.entries.iter().find(|e| e.name == name).ok_or(ENOENT)?;
-            let slot   = entry.slot;
+            let dir    = self.dir_entries(p_slot)?;
+            let slot   = dir.iter().find(|e| e.name == name).ok_or(ENOENT)?.slot;
             let node   = self.container.read_node(slot).map_err(|_| EIO)?;
             let ino    = self.inodes.write().unwrap().get_or_alloc(slot);
             Ok((ino, node))
@@ -433,7 +430,7 @@ pub mod driver {
 
         pub fn op_mkdir(&mut self, parent: u64, name: &str) -> Result<(u64, VaultNode), i32> {
             let p_slot  = self.slot_of_ino(parent).ok_or(ENOENT)?;
-            let new_dir = VaultNode::Directory(DirectoryBlock { kind: NodeKind::Directory, entries: vec![] });
+            let new_dir = VaultNode::Directory(DirectoryBlock::empty());
             let slot    = self.container.write_node(&new_dir).map_err(|_| EIO)?;
             let entry   = DirEntry { name: name.to_string(), slot, kind: NodeKind::Directory };
             if let Err(e) = self.dir_add_entry(p_slot, entry) { self.container.free_node(slot); return Err(e); }
@@ -443,11 +440,11 @@ pub mod driver {
 
         pub fn op_rmdir(&mut self, parent: u64, name: &str) -> Result<(), i32> {
             let p_slot = self.slot_of_ino(parent).ok_or(ENOENT)?;
-            let dir    = self.read_dir_block(p_slot)?;
-            let t_slot = dir.entries.iter().find(|e| e.name == name).ok_or(ENOENT)?.slot;
-            if !self.read_dir_block(t_slot)?.entries.is_empty() { return Err(ENOTEMPTY); }
+            let dir    = self.dir_entries(p_slot)?;
+            let t_slot = dir.iter().find(|e| e.name == name).ok_or(ENOENT)?.slot;
+            if !self.dir_entries(t_slot)?.is_empty() { return Err(ENOTEMPTY); }
             let removed = self.dir_remove_entry(p_slot, name)?;
-            self.container.free_node(removed);
+            self.container.dir_free(removed).map_err(|_| EIO)?;
             self.inodes.write().unwrap().remove_slot(removed);
             Ok(())
         }
@@ -494,14 +491,11 @@ pub mod driver {
                 VaultNode::Directory(_) => NodeKind::Directory,
                 _                       => NodeKind::File,
             };
-            let mut dest = self.read_dir_block(np_slot)?;
-            if let Some(pos) = dest.entries.iter().position(|e| e.name == newname) {
-                let old = dest.entries.remove(pos).slot;
-                self.container.free_node(old);
-                self.inodes.write().unwrap().remove_slot(old);
+            if let Some(old) = self.container.dir_remove(np_slot, |e| e.name == newname).map_err(|_| EIO)? {
+                self.container.free_node(old.slot);
+                self.inodes.write().unwrap().remove_slot(old.slot);
             }
-            dest.entries.push(DirEntry { name: newname.to_string(), slot: moved, kind });
-            self.container.update_node(np_slot, &VaultNode::Directory(dest)).map_err(|_| EIO)
+            self.container.dir_add(np_slot, DirEntry { name: newname.to_string(), slot: moved, kind }).map_err(|_| EIO)
         }
 
         pub fn op_open(&mut self, ino: u64) -> Result<u64, i32> {
@@ -722,12 +716,12 @@ pub mod driver {
 
         fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
             let slot = match self.slot_of_ino(ino) { Some(s) => s, None => { reply.error(ENOENT); return; } };
-            let dir  = match self.read_dir_block(slot) { Ok(d) => d, Err(e) => { reply.error(e); return; } };
+            let dir  = match self.dir_entries(slot) { Ok(d) => d, Err(e) => { reply.error(e); return; } };
             let mut entries = vec![
                 (ino, FileType::Directory, ".".to_string()),
                 (ino, FileType::Directory, "..".to_string()),
             ];
-            for e in &dir.entries {
+            for e in &dir {
                 let child_ino = self.inodes.write().unwrap().get_or_alloc(e.slot);
                 let ft = if e.kind == NodeKind::Directory { FileType::Directory } else { FileType::RegularFile };
                 entries.push((child_ino, ft, e.name.clone()));
@@ -853,13 +847,7 @@ pub mod driver {
                 data_slots: vec![], index_chain: None, data: content.to_vec(),
             });
             let slot = c.write_node(&node).unwrap();
-            let root_slot = c.root_slot();
-            let mut root = match c.read_node(root_slot).unwrap() {
-                VaultNode::Directory(d) => d,
-                _ => panic!(),
-            };
-            root.entries.push(DirEntry { name: name.into(), slot, kind: NodeKind::File });
-            c.update_node(root_slot, &VaultNode::Directory(root)).unwrap();
+            c.dir_add(c.root_slot(), DirEntry { name: name.into(), slot, kind: NodeKind::File }).unwrap();
             let ino = fuse.inodes.write().unwrap().get_or_alloc(slot);
             (slot, ino)
         }
@@ -1043,6 +1031,66 @@ pub mod driver {
             let (new_ino, _) = fuse.op_lookup(ROOT_INO, "new.txt").unwrap();
             let fh2 = fuse.op_open(new_ino).unwrap();
             assert_eq!(fuse.op_read(new_ino, fh2, 0, 1024).unwrap(), b"data");
+            std::fs::remove_file(&path).ok();
+        }
+
+        fn setup_sized(label: &str, size: u64, cipher: CipherAlgorithm) -> (Arc<VnmContainer>, VenomFuse, std::path::PathBuf) {
+            let path = tmp(label);
+            let _ = std::fs::remove_file(&path);
+            let c = Arc::new(VnmContainer::create(
+                &path, b"pass", size, cipher, "interactive", None, None,
+            ).unwrap());
+            let fuse = VenomFuse::new(c.clone());
+            (c, fuse, path)
+        }
+
+        fn many_files(label: &str, n: usize) {
+            let (c, mut fuse, path) = setup_sized(label, (n as u64 + 64) * 32 * 1024 + 16 * MB, CipherAlgorithm::XChaCha20Poly1305);
+            let free_start = c.store.free.lock().unwrap().len();
+            for i in 0..n {
+                let (_, fh) = fuse.op_create(ROOT_INO, &format!("file_{i:05}.txt")).unwrap();
+                fuse.op_release(fh).unwrap();
+            }
+            assert_eq!(fuse.op_create(ROOT_INO, "file_00000.txt").unwrap_err(), EEXIST);
+            drop(fuse);
+
+            let mut fuse = VenomFuse::new(c.clone());
+            let entries = c.dir_entries(c.root_slot()).unwrap();
+            assert_eq!(entries.len(), n);
+            for i in (0..n).step_by(97) {
+                fuse.op_lookup(ROOT_INO, &format!("file_{i:05}.txt")).unwrap();
+            }
+            for i in 0..n {
+                fuse.op_unlink(ROOT_INO, &format!("file_{i:05}.txt")).unwrap();
+            }
+            assert!(c.dir_entries(c.root_slot()).unwrap().is_empty());
+            // Every directory block except the first is released.
+            assert_eq!(c.store.free.lock().unwrap().len(), free_start);
+            std::fs::remove_file(&path).ok();
+        }
+
+        #[test]
+        fn directory_with_2000_files() { many_files("dir2000", 2000); }
+
+        #[test]
+        #[ignore = "slow: 10 000 files (cargo test -- --ignored)"]
+        fn directory_with_10000_files() { many_files("dir10000", 10_000); }
+
+        #[test]
+        fn rmdir_of_big_emptied_directory() {
+            let (c, mut fuse, path) = setup_sized("rmdir_big", 64 * MB, CipherAlgorithm::XChaCha20Poly1305);
+            let free_start = c.store.free.lock().unwrap().len();
+            let (sub, _) = fuse.op_mkdir(ROOT_INO, "sub").unwrap();
+            for i in 0..1500 {
+                let (_, fh) = fuse.op_create(sub, &format!("f{i}")).unwrap();
+                fuse.op_release(fh).unwrap();
+            }
+            assert_eq!(fuse.op_rmdir(ROOT_INO, "sub").unwrap_err(), ENOTEMPTY);
+            fuse.op_rename(sub, "f1499", ROOT_INO, "moved").unwrap();
+            for i in 0..1499 { fuse.op_unlink(sub, &format!("f{i}")).unwrap(); }
+            fuse.op_rmdir(ROOT_INO, "sub").unwrap();
+            fuse.op_unlink(ROOT_INO, "moved").unwrap();
+            assert_eq!(c.store.free.lock().unwrap().len(), free_start);
             std::fs::remove_file(&path).ok();
         }
     }

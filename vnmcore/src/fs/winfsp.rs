@@ -106,11 +106,8 @@ impl Inner {
 
     fn slot_of_ino(&self, ino: u64) -> Option<u64> { self.inodes.slot_of(ino) }
 
-    fn read_dir_block(&self, slot: u64) -> Option<DirectoryBlock> {
-        match self.container.read_node(slot) {
-            Ok(VaultNode::Directory(d)) => Some(d),
-            _ => None,
-        }
+    fn dir_entries(&self, slot: u64) -> Option<Vec<DirEntry>> {
+        self.container.dir_entries(slot).ok()
     }
 
     fn load_file_data(&self, f: &FileBlock) -> Vec<u8> {
@@ -186,13 +183,12 @@ impl Inner {
         let mut current = self.container.root_slot();
 
         for component in &components {
-            let dir = self.container.read_node(current)
-                .map_err(|_| FspError::ENOENT)?;
-            let dir = match dir {
-                VaultNode::Directory(d) => d,
-                _ => return Err(FspError::from_win32(87)), // ERROR_INVALID_PARAMETER
+            let dir = match self.container.dir_entries(current) {
+                Ok(d) => d,
+                Err(crate::VnmError::NotADirectory(_)) => return Err(FspError::from_win32(87)), // ERROR_INVALID_PARAMETER
+                Err(_) => return Err(FspError::ENOENT),
             };
-            let entry = dir.entries.iter()
+            let entry = dir.iter()
                 .find(|e| e.name.eq_ignore_ascii_case(component))
                 .ok_or(FspError::ENOENT)?;
             current = entry.slot;
@@ -381,7 +377,7 @@ impl FileSystemContext for VenomWinfsp {
             || (create_options & 0x0000_0001) != 0; // FILE_DIRECTORY_FILE
 
         let new_node = if is_dir {
-            VaultNode::Directory(DirectoryBlock { kind: NodeKind::Directory, entries: vec![] })
+            VaultNode::Directory(DirectoryBlock::empty())
         } else {
             VaultNode::File(FileBlock { kind: NodeKind::File, total_size: 0, next_slot: None, data: vec![] })
         };
@@ -389,18 +385,16 @@ impl FileSystemContext for VenomWinfsp {
         let new_slot = inner.container.write_node(&new_node).map_err(|_| FspError::EIO)?;
 
         // Add to parent directory
-        let mut parent_dir = inner.read_dir_block(parent_slot).ok_or(FspError::ENOENT)?;
-        if parent_dir.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+        let parent_dir = inner.dir_entries(parent_slot).ok_or(FspError::ENOENT)?;
+        if parent_dir.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
             inner.container.free_node(new_slot);
             return Err(FspError::EEXIST);
         }
-        parent_dir.entries.push(DirEntry {
+        inner.container.dir_add(parent_slot, DirEntry {
             name: name.clone(),
             slot: new_slot,
             kind: if is_dir { NodeKind::Directory } else { NodeKind::File },
-        });
-        inner.container.update_node(parent_slot, &VaultNode::Directory(parent_dir))
-            .map_err(|_| FspError::EIO)?;
+        }).map_err(|_| FspError::EIO)?;
 
         let ino = inner.inodes.get_or_alloc(new_slot);
         let fh  = inner.alloc_fh();
@@ -506,9 +500,7 @@ impl FileSystemContext for VenomWinfsp {
         let slot = of.slot;
         let size = if of.is_dir { 0 } else { of.data.len() as u64 };
         *file_info = if of.is_dir {
-            inner.node_to_file_info(slot, &VaultNode::Directory(DirectoryBlock {
-                kind: NodeKind::Directory, entries: vec![],
-            }), self.created_at)
+            inner.node_to_file_info(slot, &VaultNode::Directory(DirectoryBlock::empty()), self.created_at)
         } else {
             inner.node_to_file_info(slot, &VaultNode::File(FileBlock {
                 kind: NodeKind::File, total_size: size, next_slot: None, data: vec![],
@@ -585,9 +577,7 @@ impl FileSystemContext for VenomWinfsp {
         let old_trimmed = old_path.trim_matches(|c| c == '\\' || c == '/');
         let (old_parent_path, old_name) = split_path(old_trimmed);
         let old_parent_slot = resolve_slot(&mut inner, old_parent_path)?;
-        let mut old_parent = inner.read_dir_block(old_parent_slot).ok_or(FspError::ENOENT)?;
-        old_parent.entries.retain(|e| !e.name.eq_ignore_ascii_case(old_name));
-        inner.container.update_node(old_parent_slot, &VaultNode::Directory(old_parent))
+        inner.container.dir_remove(old_parent_slot, |e| e.name.eq_ignore_ascii_case(old_name))
             .map_err(|_| FspError::EIO)?;
 
         // Add to new parent
@@ -595,16 +585,16 @@ impl FileSystemContext for VenomWinfsp {
         let new_trimmed = new_path.trim_matches(|c| c == '\\' || c == '/');
         let (new_parent_path, new_name) = split_path(new_trimmed);
         let new_parent_slot = resolve_slot(&mut inner, new_parent_path)?;
-        let mut new_parent = inner.read_dir_block(new_parent_slot).ok_or(FspError::ENOENT)?;
+        let new_parent = inner.dir_entries(new_parent_slot).ok_or(FspError::ENOENT)?;
 
-        if let Some(pos) = new_parent.entries.iter().position(|e| e.name.eq_ignore_ascii_case(new_name)) {
+        if new_parent.iter().any(|e| e.name.eq_ignore_ascii_case(new_name)) {
             if !replace_if_exists { return Err(FspError::EEXIST); }
-            let old_slot = new_parent.entries.remove(pos).slot;
-            inner.container.free_node(old_slot);
-            inner.inodes.remove(old_slot);
+            if let Ok(Some(old)) = inner.container.dir_remove(new_parent_slot, |e| e.name.eq_ignore_ascii_case(new_name)) {
+                inner.container.free_node(old.slot);
+                inner.inodes.remove(old.slot);
+            }
         }
-        new_parent.entries.push(DirEntry { name: new_name.to_string(), slot, kind });
-        inner.container.update_node(new_parent_slot, &VaultNode::Directory(new_parent))
+        inner.container.dir_add(new_parent_slot, DirEntry { name: new_name.to_string(), slot, kind })
             .map_err(|_| FspError::EIO)?;
 
         Ok(())
@@ -634,14 +624,14 @@ impl FileSystemContext for VenomWinfsp {
         if !of.is_dir { return Err(FspError::ENOTDIR); }
 
         let slot = of.slot;
-        let dir  = inner.read_dir_block(slot).ok_or(FspError::ENOENT)?;
+        let dir  = inner.dir_entries(slot).ok_or(FspError::ENOENT)?;
 
         let marker_str = marker.map(|m| m.to_string_lossy().to_string());
         let mut past_marker = marker_str.is_none();
 
         let mut added = 0u32;
 
-        for entry in &dir.entries {
+        for entry in &dir {
             if !past_marker {
                 if let Some(ref m) = marker_str {
                     if entry.name.eq_ignore_ascii_case(m) { past_marker = true; }
@@ -702,14 +692,12 @@ fn resolve_slot(inner: &mut Inner, path: &str) -> Result<u64, FspError> {
 /// Walk the tree from root to find and remove `target_slot` from its parent.
 fn delete_slot_from_tree(inner: &mut Inner, target_slot: u64) -> Result<(), ()> {
     fn walk(inner: &mut Inner, dir_slot: u64, target: u64) -> bool {
-        let dir = match inner.container.read_node(dir_slot) {
-            Ok(VaultNode::Directory(d)) => d,
-            _ => return false,
+        let dir = match inner.container.dir_entries(dir_slot) {
+            Ok(d) => d,
+            Err(_) => return false,
         };
-        if let Some(pos) = dir.entries.iter().position(|e| e.slot == target) {
-            let mut updated = dir.clone();
-            updated.entries.remove(pos);
-            let _ = inner.container.update_node(dir_slot, &VaultNode::Directory(updated));
+        if dir.iter().any(|e| e.slot == target) {
+            let _ = inner.container.dir_remove(dir_slot, |e| e.slot == target);
             // Free the deleted node + its file chain
             if let Ok(VaultNode::File(f)) = inner.container.read_node(target) {
                 let mut next = f.next_slot;
@@ -725,7 +713,7 @@ fn delete_slot_from_tree(inner: &mut Inner, target_slot: u64) -> Result<(), ()> 
             return true;
         }
         // Recurse into subdirectories
-        for entry in &dir.entries.clone() {
+        for entry in &dir {
             if matches!(entry.kind, NodeKind::Directory) {
                 if walk(inner, entry.slot, target) { return true; }
             }

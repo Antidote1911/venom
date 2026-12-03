@@ -14,6 +14,9 @@ pub enum VnmError {
     #[error("Slot not found: {0}")]
     SlotNotFound(u64),
 
+    #[error("Slot {0} is not a directory")]
+    NotADirectory(u64),
+
     #[error("Corrupted slot {0}: {1}")]
     CorruptedSlot(u64, String),
 
