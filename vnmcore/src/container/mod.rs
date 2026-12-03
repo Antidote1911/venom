@@ -6,7 +6,7 @@ pub use header::{
     MAX_PASSWORD_SLOTS, MAX_KEY_SLOTS, PW_SLOT_SIZE, KEY_SLOT_SIZE, RECIPIENT_AREA_SIZE,
     TAIL_SIZE, ALL_CIPHERS,
     encode_header, encode_hidden_header, decode_header, derive_hidden_key, is_v1_header,
-    read_header_plaintext, kdf_params_for_profile_id,
+    read_header_plaintext, container_nonce, kdf_params_for_profile_id,
 };
 pub use recipient::{
     encode_password_slot, try_password_slot,

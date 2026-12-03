@@ -79,7 +79,7 @@ fn no_plaintext_marker_anywhere() {
         put_file(&h, "h.txt", b"hidden data");
     }
     let raw = std::fs::read(&path).unwrap();
-    for marker in [b"VNMB".as_slice(), b"VNM1", b"VNM2"] {
+    for marker in [b"VNMB".as_slice(), b"VNM1", b"VNM2", b"VNM3"] {
         assert!(raw.windows(4).all(|w| w != marker), "found {:?} in clear", std::str::from_utf8(marker));
     }
     std::fs::remove_file(&path).ok();

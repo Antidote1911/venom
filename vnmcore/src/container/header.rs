@@ -1,27 +1,31 @@
-//! On-disk container header — format version 2.
+//! On-disk container header — format version 3.
 //!
 //! ## Layout (512 bytes)
 //!
 //! Outer header:
-//!   [0..64]    random bytes
+//!   [0..64]    container nonce — random, set at creation and never changed;
+//!              bound into the AAD of every recipient slot
 //!   [64]       random byte
 //!   [65]       kdf_profile_id (0=interactive, 1=sensitive)
-//!   [66]       num_password_slots (u8, plaintext — max MAX_PASSWORD_SLOTS)
-//!   [67]       num_key_slots (u8, plaintext — max MAX_KEY_SLOTS)
-//!   [68..512]  seal(K_master, cipher, AAD_OUTER, body)
+//!   [66]       num_password_slots (u8 — max MAX_PASSWORD_SLOTS)
+//!   [67]       random byte (key slots are not counted in clear)
+//!   [68..512]  seal(K_master, cipher, AAD_OUTER || raw[0..68], body)
+//!
+//! The plaintext prefix [0..68] is part of the AAD: changing any of it makes
+//! the header fail to decrypt.
 //!
 //! Hidden header (nothing in clear — indistinguishable from random bytes):
 //!   [0..64]    Argon2id salt; the low bit of byte 0 is the KDF profile
 //!   [64..68]   random bytes
-//!   [68..512]  seal(K_hidden, cipher, AAD_HIDDEN, body),
+//!   [68..512]  seal(K_hidden, cipher, AAD_HIDDEN || raw[0..68], body),
 //!              K_hidden = Argon2id(hidden password, salt)
 //!
 //! The sealed block always fills [68..512]: body_len = 444 - seal_overhead.
 //!
 //! ## Header body plaintext
 //!
-//!   [0..4]    magic "VNM2"
-//!   [4..8]    version u32 LE = 2
+//!   [0..4]    magic "VNM3"
+//!   [4..8]    version u32 LE = 3
 //!   [8..16]   data_area_offset u64 LE
 //!   [16..24]  outer: total number of data slots (whole file capacity)
 //!             hidden: number of hidden data slots
@@ -30,7 +34,8 @@
 //!   [40..48]  created_at u64 LE
 //!   [48..112] label [u8; 64]
 //!   [112..128] container_id [u8; 16]
-//!   [128..]   zero
+//!   [128]     key_slot_mask u8 — bit j set = key slot j in use (outer only)
+//!   [129..]   zero
 //!
 //! ## Header positions (file tail is always 1024 bytes)
 //!
@@ -70,8 +75,8 @@ pub const DATA_AREA_OFFSET: u64 = HEADER_REGION_SIZE + RECIPIENT_AREA_SIZE as u6
 /// Bytes after the last data slot: outer backup header + hidden primary header.
 pub const TAIL_SIZE: u64 = 1024;
 
-pub const MAGIC:          &[u8; 4] = b"VNM2";
-pub const FORMAT_VERSION: u32      = 2;
+pub const MAGIC:          &[u8; 4] = b"VNM3";
+pub const FORMAT_VERSION: u32      = 3;
 
 const SALT_LEN:     usize = 64;
 const BODY_OFFSET:  usize = 68;   // after salt(64) + cipher(1) + profile(1) + n_pw(1) + n_key(1) = 68
@@ -89,8 +94,16 @@ pub(crate) fn body_len(cipher: CipherAlgorithm) -> usize {
     // Serpent256-EAX: 444 - (16+16) = 412
 }
 
-const AAD_OUTER:  &[u8] = b"vnm:header:outer:v2";
-const AAD_HIDDEN: &[u8] = b"vnm:header:hidden:v2";
+const AAD_OUTER:  &[u8] = b"vnm:header:outer:v3";
+const AAD_HIDDEN: &[u8] = b"vnm:header:hidden:v3";
+
+/// Header AAD: domain label followed by the whole plaintext prefix.
+fn header_aad(label: &[u8], raw: &[u8; HEADER_SIZE]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(label.len() + BODY_OFFSET);
+    aad.extend_from_slice(label);
+    aad.extend_from_slice(&raw[..BODY_OFFSET]);
+    aad
+}
 
 /// All ciphers, in the order they are probed when opening.
 pub const ALL_CIPHERS: &[CipherAlgorithm] = &[
@@ -106,7 +119,10 @@ pub struct HeaderPayload {
     pub cipher:            CipherAlgorithm,
     pub kdf_profile:       u8,
     pub num_password_slots: u8,
-    pub num_key_slots:     u8,
+    /// Bit j set = key slot j holds a recipient (outer volume only).
+    pub key_slot_mask:     u8,
+    /// Outer: the container nonce (header bytes 0..64).  Hidden: the salt.
+    pub nonce:             [u8; 64],
     /// outer: outer-only slot count; hidden: hidden slot count.
     pub outer_slots:       u64,
     /// outer: 0; hidden: first slot index of the hidden volume.
@@ -130,18 +146,21 @@ fn encode_body(payload: &HeaderPayload) -> Vec<u8> {
     body[40..48].copy_from_slice(&payload.created_at.to_le_bytes());
     body[48..112].copy_from_slice(&payload.label);
     body[112..128].copy_from_slice(&payload.container_id);
+    body[128] = payload.key_slot_mask;
     body
 }
 
-/// Encode + encrypt the outer header with K_master.
+/// Encode + encrypt the outer header with K_master.  `payload.nonce` is
+/// written as the container nonce.
 pub fn encode_header(payload: &HeaderPayload, k_master: &[u8; 32]) -> Result<[u8; HEADER_SIZE]> {
     let mut buf = [0u8; HEADER_SIZE];
     rand::thread_rng().fill_bytes(&mut buf[..BODY_OFFSET]);
+    buf[..SALT_LEN].copy_from_slice(&payload.nonce);
     buf[65] = payload.kdf_profile;
     buf[66] = payload.num_password_slots;
-    buf[67] = payload.num_key_slots;
 
-    let enc = seal(k_master, payload.cipher, AAD_OUTER, &encode_body(payload))?;
+    let aad = header_aad(AAD_OUTER, &buf);
+    let enc = seal(k_master, payload.cipher, &aad, &encode_body(payload))?;
     debug_assert_eq!(enc.len(), BODY_AVAILABLE);
     buf[BODY_OFFSET..].copy_from_slice(&enc);
     Ok(buf)
@@ -158,7 +177,8 @@ pub fn encode_hidden_header(
     buf[0] = (buf[0] & !1) | (payload.kdf_profile & 1);
 
     let key = derive_hidden_key(&buf, password)?;
-    let enc = seal(&key, payload.cipher, AAD_HIDDEN, &encode_body(payload))?;
+    let aad = header_aad(AAD_HIDDEN, &buf);
+    let enc = seal(&key, payload.cipher, &aad, &encode_body(payload))?;
     debug_assert_eq!(enc.len(), BODY_AVAILABLE);
     buf[BODY_OFFSET..].copy_from_slice(&enc);
     Ok((buf, key))
@@ -177,7 +197,8 @@ pub fn derive_hidden_key(raw: &[u8; HEADER_SIZE], password: &[u8]) -> Result<Loc
 }
 
 /// True if `raw` looks like a format-1 header (plaintext "VNMB" marker at
-/// offset 68).  Format 1 is no longer supported.
+/// offset 68).  Formats 1 and 2 are no longer supported; a format-2
+/// container is recognised from its recipient slots (see `recipient`).
 pub fn is_v1_header(raw: &[u8; HEADER_SIZE]) -> bool {
     &raw[BODY_OFFSET..BODY_OFFSET + 4] == b"VNMB"
 }
@@ -190,17 +211,13 @@ pub fn decode_header(
     cipher:    CipherAlgorithm,
     is_hidden: bool,
 ) -> Result<HeaderPayload> {
-    let (kdf_profile, num_pw, num_key) = if is_hidden {
-        (raw[0] & 1, 1, 0)
-    } else {
-        (raw[65], raw[66], raw[67])
-    };
+    let (kdf_profile, num_pw) = if is_hidden { (raw[0] & 1, 1) } else { (raw[65], raw[66]) };
 
-    let aad  = if is_hidden { AAD_HIDDEN } else { AAD_OUTER };
-    let body = open(key, cipher, aad, &raw[BODY_OFFSET..BODY_OFFSET + BODY_AVAILABLE])
+    let aad  = header_aad(if is_hidden { AAD_HIDDEN } else { AAD_OUTER }, raw);
+    let body = open(key, cipher, &aad, &raw[BODY_OFFSET..BODY_OFFSET + BODY_AVAILABLE])
         .map_err(|_| VnmError::AuthenticationFailed)?;
 
-    if body.len() < 128 { return Err(VnmError::InvalidFormat("header body too short".into())); }
+    if body.len() < 129 { return Err(VnmError::InvalidFormat("header body too short".into())); }
     if &body[0..4] != MAGIC { return Err(VnmError::AuthenticationFailed); }
     let version = u32::from_le_bytes(body[4..8].try_into().unwrap());
     if version != FORMAT_VERSION {
@@ -216,15 +233,25 @@ pub fn decode_header(
     let mut container_id = [0u8; 16];
     container_id.copy_from_slice(&body[112..128]);
 
-    Ok(HeaderPayload { cipher, kdf_profile, num_password_slots: num_pw, num_key_slots: num_key,
-        outer_slots, hidden_start, root_slot, created_at, label, container_id })
+    let mut nonce = [0u8; 64];
+    nonce.copy_from_slice(&raw[..SALT_LEN]);
+
+    Ok(HeaderPayload { cipher, kdf_profile, num_password_slots: num_pw, key_slot_mask: body[128],
+        nonce, outer_slots, hidden_start, root_slot, created_at, label, container_id })
 }
 
-/// Read the outer header's unauthenticated plaintext fields: kdf_profile,
-/// slot counts.  The cipher is never stored in clear: it is discovered by
+/// Read the outer header's plaintext fields: kdf_profile, password slot count.  The cipher is never stored in clear: it is discovered by
 /// trying all supported ciphers.
-pub fn read_header_plaintext(raw: &[u8; HEADER_SIZE]) -> (u8, u8, u8) {
-    (raw[65], raw[66], raw[67]) // kdf_profile, num_password_slots, num_key_slots
+/// They are authenticated only once the header is decrypted (they are in its AAD).
+pub fn read_header_plaintext(raw: &[u8; HEADER_SIZE]) -> (u8, u8) {
+    (raw[65], raw[66]) // kdf_profile, num_password_slots
+}
+
+/// The outer header's container nonce (bytes 0..64).
+pub fn container_nonce(raw: &[u8; HEADER_SIZE]) -> [u8; 64] {
+    let mut n = [0u8; 64];
+    n.copy_from_slice(&raw[..SALT_LEN]);
+    n
 }
 
 /// Hardcoded Argon2id parameters per profile ID.

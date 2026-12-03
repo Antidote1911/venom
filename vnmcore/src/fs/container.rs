@@ -45,7 +45,7 @@ use crate::container::{
     HEADER_REGION_SIZE, SLOT_SIZE, DATA_AREA_OFFSET, TAIL_SIZE, ALL_CIPHERS,
     MAX_PASSWORD_SLOTS, MAX_KEY_SLOTS, PW_SLOT_SIZE, KEY_SLOT_SIZE,
     encode_header, encode_hidden_header, decode_header, derive_hidden_key, is_v1_header,
-    read_header_plaintext,
+    read_header_plaintext, container_nonce,
     encode_password_slot, try_password_slot,
     encode_key_slot, try_key_slot,
 };
@@ -170,7 +170,7 @@ impl VnmContainer {
 
             let hid_payload = HeaderPayload {
                 cipher, kdf_profile: hid_kdf_id,
-                num_password_slots: 1, num_key_slots: 0,
+                num_password_slots: 1, key_slot_mask: 0, nonce: [0u8; 64],
                 outer_slots: hidden_slots, hidden_start: hid_start,
                 root_slot: hid_start + 1, created_at: now, label: hid_lbl,
                 container_id: hid_container_id,
@@ -196,9 +196,11 @@ impl VnmContainer {
         }
         // An empty outer_password means "key-only access" — no password slot is created.
         let has_password = !outer_password.is_empty();
+        let mut nonce = [0u8; 64];
+        rand::thread_rng().fill_bytes(&mut nonce);
         let outer_payload = HeaderPayload {
             cipher, kdf_profile: kdf_id,
-            num_password_slots: u8::from(has_password), num_key_slots: 0,
+            num_password_slots: u8::from(has_password), key_slot_mask: 0, nonce,
             outer_slots, hidden_start: 0,
             root_slot: OUTER_ROOT_SLOT, created_at: now, label: lbl,
             container_id: outer_container_id,
@@ -209,7 +211,7 @@ impl VnmContainer {
 
         // 4. Write password recipient slot (only when a password is provided)
         if has_password {
-            let pw_slot = encode_password_slot(&k_outer, outer_password, kdf_id)?;
+            let pw_slot = encode_password_slot(&k_outer, outer_password, kdf_id, &nonce, 0)?;
             write_recipient_slot(path, 0, &pw_slot)?;
         }
         // Remaining slots stay as random bytes (already filled in step 1)
@@ -323,24 +325,25 @@ impl VnmContainer {
     ) -> Result<Option<Self>> {
         let backup_off = file_size.saturating_sub(TAIL_SIZE);
 
-        // Slot counts come from the primary header's plaintext; if both are
-        // zero (damaged), use the backup's before running the KDF.
-        let (_, n_pw0, n_key0) = read_header_plaintext(raw_0);
-        let (n_pw, n_key) = if n_pw0 == 0 && n_key0 == 0 {
-            read_512_at(path, backup_off).ok()
-                .map(|raw| { let (_, p, k) = read_header_plaintext(&raw); (p, k) })
-                .filter(|&(p, k)| p > 0 || k > 0)
-                .unwrap_or((n_pw0, n_key0))
-        } else {
-            (n_pw0, n_key0)
-        };
+        // The password slot count and the container nonce come from the
+        // primary header; if the backup's prefix differs (one copy damaged),
+        // its values are tried too.  They are authenticated when the header
+        // is decrypted.
+        let backup = read_512_at(path, backup_off).ok();
+        let mut nonces = vec![container_nonce(raw_0)];
+        let mut n_pw = read_header_plaintext(raw_0).1;
+        if let Some(b) = &backup {
+            if container_nonce(b) != nonces[0] { nonces.push(container_nonce(b)); }
+            n_pw = n_pw.max(read_header_plaintext(b).1);
+        }
+        let n_pw = n_pw.min(MAX_PASSWORD_SLOTS as u8);
 
         // K_master comes from a recipient slot; the container cipher is then
         // found by probing every cipher against the header (password slots
         // always use Triple whatever the container cipher).
         let k_outer = match credential {
-            OpenCredential::Password(pw)      => try_pw_slots(path, pw, n_pw),
-            OpenCredential::PrivateKey(priv_) => try_key_slots(path, priv_, n_key),
+            OpenCredential::Password(pw)      => try_pw_slots(path, pw, n_pw, &nonces)?,
+            OpenCredential::PrivateKey(priv_) => try_key_slots(path, priv_, &nonces)?,
         };
         let Some((k, _)) = k_outer else { return Ok(None) };
 
@@ -446,73 +449,63 @@ impl VnmContainer {
 
     /// List all recipient slots (password and ML-KEM).
     pub fn list_recipients(&self) -> Result<Vec<RecipientInfo>> {
-        let raw = read_512_at(&self.path, 0)?;
-        let (_, n_pw, n_key) = read_header_plaintext(&raw);
-        let mut out = vec![];
-        for i in 0..n_pw as usize {
-            out.push(RecipientInfo { is_key: false, slot_index: i });
-        }
-        for j in 0..n_key as usize {
-            out.push(RecipientInfo { is_key: true, slot_index: j });
-        }
+        let meta = self.outer_header()?;
+        let mut out: Vec<RecipientInfo> = (0..meta.num_password_slots as usize)
+            .map(|i| RecipientInfo { is_key: false, slot_index: i })
+            .collect();
+        out.extend((0..MAX_KEY_SLOTS)
+            .filter(|j| meta.key_slot_mask & (1 << j) != 0)
+            .map(|j| RecipientInfo { is_key: true, slot_index: j }));
         Ok(out)
+    }
+
+    /// Decrypt the outer header (primary copy) with this volume's K_master.
+    fn outer_header(&self) -> Result<HeaderPayload> {
+        if self.is_hidden {
+            return Err(VnmError::InvalidFormat("the hidden volume has no recipients".into()));
+        }
+        decode_header(&read_512_at(&self.path, 0)?, &self.k_master, self.cipher, false)
     }
 
     /// Add a new password recipient.
     pub fn add_password_recipient(&self, new_password: &[u8]) -> Result<()> {
-        let raw = read_512_at(&self.path, 0)?;
-        let (kdf_profile, n_pw, n_key) = read_header_plaintext(&raw);
-        if n_pw as usize >= MAX_PASSWORD_SLOTS {
+        let meta = self.outer_header()?;
+        let i = meta.num_password_slots as usize;
+        if i >= MAX_PASSWORD_SLOTS {
             return Err(VnmError::InvalidFormat("max password recipients reached".into()));
         }
-        let slot = encode_password_slot(&self.k_master, new_password, kdf_profile)?;
-        write_recipient_slot(&self.path, n_pw as usize, &slot)?;
-        update_slot_counts(&self.path, n_pw + 1, n_key, &self.k_master, self.cipher, &raw)?;
-        Ok(())
+        let slot = encode_password_slot(&self.k_master, new_password, meta.kdf_profile, &meta.nonce, i)?;
+        write_recipient_slot(&self.path, i, &slot)?;
+        write_outer_header(&self.path, &self.k_master,
+            &HeaderPayload { num_password_slots: meta.num_password_slots + 1, ..meta })
     }
 
-    /// Add a new ML-KEM (post-quantum) recipient using their public key.
+    /// Add a new hybrid (X25519 + ML-KEM) recipient using their public key.
     pub fn add_key_recipient(&self, recipient: &HybridPublicKey) -> Result<()> {
-        let raw = read_512_at(&self.path, 0)?;
-        let (_, n_pw, n_key) = read_header_plaintext(&raw);
-        if n_key as usize >= MAX_KEY_SLOTS {
-            return Err(VnmError::InvalidFormat("max key recipients reached".into()));
-        }
-        let slot = encode_key_slot(&self.k_master, recipient, self.cipher)?;
-        write_key_slot_raw(&self.path, n_key as usize, &slot)?;
-        update_slot_counts(&self.path, n_pw, n_key + 1, &self.k_master, self.cipher, &raw)?;
-        Ok(())
+        let meta = self.outer_header()?;
+        let j = (0..MAX_KEY_SLOTS).find(|j| meta.key_slot_mask & (1 << j) == 0)
+            .ok_or_else(|| VnmError::InvalidFormat("max key recipients reached".into()))?;
+        let slot = encode_key_slot(&self.k_master, recipient, self.cipher, &meta.nonce, j)?;
+        write_key_slot_raw(&self.path, j, &slot)?;
+        write_outer_header(&self.path, &self.k_master,
+            &HeaderPayload { key_slot_mask: meta.key_slot_mask | (1 << j), ..meta })
     }
 
-    /// Remove the ML-KEM key slot at the given index.
+    /// Remove the key recipient in slot `slot_index` (from `list_recipients`).
     ///
-    /// The caller must provide `slot_index` from `list_recipients()`.
-    /// Remaining slots are compacted (shifted down) and the freed slot is wiped.
+    /// The slot is overwritten with random bytes; other slots do not move
+    /// (they are bound to their index).  Whoever already extracted K_master
+    /// keeps access.
     pub fn remove_key_recipient(&self, slot_index: usize) -> Result<()> {
-        let raw = read_512_at(&self.path, 0)?;
-        let (_, n_pw, n_key) = read_header_plaintext(&raw);
-
-        if slot_index >= n_key as usize {
-            return Err(VnmError::InvalidFormat("key slot index out of range".into()));
+        let meta = self.outer_header()?;
+        if slot_index >= MAX_KEY_SLOTS || meta.key_slot_mask & (1 << slot_index) == 0 {
+            return Err(VnmError::InvalidFormat("no key recipient in this slot".into()));
         }
-
-        let mut slots: Vec<[u8; KEY_SLOT_SIZE]> = (0..n_key as usize)
-            .map(|i| read_key_slot_raw(&self.path, i))
-            .collect::<Result<_>>()?;
-
-        slots.remove(slot_index);
-
-        for (i, s) in slots.iter().enumerate() {
-            write_key_slot_raw(&self.path, i, s)?;
-        }
-        // Wipe the now-unused last slot with random bytes
-        let mut rng = rand::thread_rng();
-        let mut random_slot = vec![0u8; KEY_SLOT_SIZE];
-        rng.fill_bytes(&mut random_slot);
-        write_key_slot_raw(&self.path, slots.len(), random_slot.as_slice().try_into().unwrap())?;
-
-        update_slot_counts(&self.path, n_pw, n_key - 1, &self.k_master, self.cipher, &raw)?;
-        Ok(())
+        let mut random_slot = [0u8; KEY_SLOT_SIZE];
+        rand::thread_rng().fill_bytes(&mut random_slot);
+        write_key_slot_raw(&self.path, slot_index, &random_slot)?;
+        write_outer_header(&self.path, &self.k_master,
+            &HeaderPayload { key_slot_mask: meta.key_slot_mask & !(1 << slot_index), ..meta })
     }
 
     // ── Node I/O ──────────────────────────────────────────────────────────────
@@ -732,13 +725,13 @@ fn write_key_slot_raw(path: &Path, j: usize, slot: &[u8; KEY_SLOT_SIZE]) -> Resu
     write_bytes_at(path, key_slot_offset(j), slot)
 }
 
-/// Try all password slots.  Returns (K_master locked, cipher) on success.
-fn try_pw_slots(path: &Path, pw: &[u8], n: u8) -> Option<(LockedMemory<[u8; 32]>, CipherAlgorithm)> {
+/// Try the first `n` password slots.  Returns (K_master locked, cipher) on success.
+fn try_pw_slots(path: &Path, pw: &[u8], n: u8, nonces: &[[u8; 64]]) -> Result<Option<(LockedMemory<[u8; 32]>, CipherAlgorithm)>> {
     for i in 0..n as usize {
-        let slot = read_pw_slot_raw(path, i).ok()?;
-        if let Some(result) = try_password_slot(&slot, pw) { return Some(result); }
+        let slot = read_pw_slot_raw(path, i)?;
+        if let Some(result) = try_password_slot(&slot, pw, nonces, i)? { return Ok(Some(result)); }
     }
-    None
+    Ok(None)
 }
 
 fn read_pw_slot_raw(path: &Path, i: usize) -> Result<[u8; PW_SLOT_SIZE]> {
@@ -749,26 +742,21 @@ fn read_pw_slot_raw(path: &Path, i: usize) -> Result<[u8; PW_SLOT_SIZE]> {
     Ok(buf)
 }
 
-/// Try all ML-KEM slots.  Returns (K_master locked, cipher) on success.
-fn try_key_slots(path: &Path, private: &HybridPrivateKey, n: u8) -> Option<(LockedMemory<[u8; 32]>, CipherAlgorithm)> {
-    for j in 0..n as usize {
-        let slot = read_key_slot_raw(path, j).ok()?;
-        if let Some(result) = try_key_slot(&slot, private) { return Some(result); }
+/// Try every key slot (unused ones hold random bytes and simply fail).
+fn try_key_slots(path: &Path, private: &HybridPrivateKey, nonces: &[[u8; 64]]) -> Result<Option<(LockedMemory<[u8; 32]>, CipherAlgorithm)>> {
+    for j in 0..MAX_KEY_SLOTS {
+        let slot = read_key_slot_raw(path, j)?;
+        if let Some(result) = try_key_slot(&slot, private, nonces, j)? { return Ok(Some(result)); }
     }
-    None
+    Ok(None)
 }
 
-/// Re-write the outer header (primary + backup at EOF-1024) with updated slot counts.
-fn update_slot_counts(
-    path: &Path, n_pw: u8, n_key: u8, k_master: &[u8; 32],
-    cipher: CipherAlgorithm, old_raw: &[u8; 512],
-) -> Result<()> {
-    let meta = decode_header(old_raw, k_master, cipher, false)?;
-    let new_payload = HeaderPayload { num_password_slots: n_pw, num_key_slots: n_key, ..meta };
-    let new_hdr = encode_header(&new_payload, k_master)?;
+/// Write the outer header (primary + backup at EOF-1024).
+fn write_outer_header(path: &Path, k_master: &[u8; 32], payload: &HeaderPayload) -> Result<()> {
+    let hdr = encode_header(payload, k_master)?;
     let file_size = std::fs::metadata(path)?.len();
-    write_bytes_at(path, 0, &new_hdr)?;                         // primary
-    write_bytes_at(path, file_size - TAIL_SIZE, &new_hdr)       // backup (EOF-1024)
+    write_bytes_at(path, 0, &hdr)?;                         // primary
+    write_bytes_at(path, file_size - TAIL_SIZE, &hdr)       // backup (EOF-1024)
 }
 
 /// Find the hidden header with `password`: primary at EOF-512, backup at
