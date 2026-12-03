@@ -259,7 +259,7 @@ fn hybrid_kem_round_trip() {
     let alice = generate();
     let ct = encapsulate(&alice.public).unwrap();
     let ss2 = decapsulate(&alice, &ct.x25519_eph_pk, &ct.mlkem_ct).unwrap();
-    assert_eq!(ct.shared_secret, ss2, "hybrid shared secrets must match");
+    assert_eq!(*ct.shared_secret, *ss2, "hybrid shared secrets must match");
 }
 
 #[test]

@@ -13,7 +13,7 @@ fn dummy_kdf() -> KdfParams {
 
 fn derive_test_key(password: &[u8]) -> [u8; 32] {
     let dk = derive_key(password, &dummy_kdf()).unwrap();
-    dk.as_array_32().unwrap()
+    *dk.as_array_32().unwrap()
 }
 
 #[test]

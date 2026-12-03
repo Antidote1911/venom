@@ -33,9 +33,10 @@ impl DerivedKey {
         &self.0
     }
 
-    pub fn as_array_32(&self) -> Option<[u8; 32]> {
+    /// Copy as a 32-byte array, itself zeroized on drop.
+    pub fn as_array_32(&self) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         if self.0.len() == 32 {
-            let mut arr = [0u8; 32];
+            let mut arr = zeroize::Zeroizing::new([0u8; 32]);
             arr.copy_from_slice(&self.0);
             Some(arr)
         } else {

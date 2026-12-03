@@ -31,7 +31,6 @@
 //!   KEY_SLOT_SIZE = 32 + 1568 + 135 = 1735 (Triple max)
 
 use crate::{Result, VnmError};
-use zeroize::Zeroizing;
 use crate::container::CipherAlgorithm;
 use crate::container::kdf_params_for_profile_id;
 use crate::crypto::{derive_key, seal, open_into_32, seal_overhead, SEAL_OVERHEAD_MAX};
@@ -115,7 +114,7 @@ pub fn encode_password_slot(
     let mut kdf = kdf_params_for_profile_id(kdf_profile);
     kdf.salt = hex::encode(&buf[0..32]);
     let dk  = derive_key(password, &kdf)?;
-    let key = Zeroizing::new(dk.as_array_32().ok_or_else(|| VnmError::KdfError("unexpected key length".into()))?);
+    let key = dk.as_array_32().ok_or_else(|| VnmError::KdfError("unexpected key length".into()))?;
     let enc = seal(&key, CipherAlgorithm::Triple, &slot_aad(AAD_PW, nonce, index), k_master)?;
     buf[33..33 + enc.len()].copy_from_slice(&enc);
     Ok(buf)
@@ -132,7 +131,7 @@ pub fn try_password_slot(
     let mut kdf = kdf_params_for_profile_id(slot[32]);
     kdf.salt = hex::encode(&slot[0..32]);
     let Ok(dk) = derive_key(password, &kdf) else { return Ok(None) };
-    let Some(key) = dk.as_array_32().map(Zeroizing::new) else { return Ok(None) };
+    let Some(key) = dk.as_array_32() else { return Ok(None) };
     open_k_master(&key, slot, 33, AAD_PW, AAD_PW_V2, nonces, index)
 }
 

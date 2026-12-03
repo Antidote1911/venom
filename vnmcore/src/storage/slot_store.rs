@@ -111,11 +111,11 @@ impl SlotStore {
     /// Using a per-slot key means that a cipher-level compromise of one slot's
     /// key does not expose K_master or any other slot's key.
     /// The slot index is also kept as AEAD AAD for an independent binding layer.
-    fn derive_slot_key(&self, slot: u64) -> [u8; 32] {
-        let mut ikm = [0u8; 40]; // K_master(32) || slot_index_le8(8)
+    fn derive_slot_key(&self, slot: u64) -> zeroize::Zeroizing<[u8; 32]> {
+        let mut ikm = zeroize::Zeroizing::new([0u8; 40]); // K_master(32) || slot_index_le8(8)
         ikm[..32].copy_from_slice(&*self.master_key);
         ikm[32..].copy_from_slice(&slot.to_le_bytes());
-        blake3::derive_key("venom:slot:v1", &ikm)
+        zeroize::Zeroizing::new(blake3::derive_key("venom:slot:v1", &*ikm))
     }
 
     /// Encrypt `plaintext` and write it to `slot`.
@@ -124,7 +124,7 @@ impl SlotStore {
         if 4 + plaintext.len() > inner_len {
             return Err(VnmError::Serialization("plaintext too large for one slot".into()));
         }
-        let mut inner = vec![0u8; inner_len];
+        let mut inner = zeroize::Zeroizing::new(vec![0u8; inner_len]);
         inner[0..4].copy_from_slice(&(plaintext.len() as u32).to_le_bytes());
         inner[4..4 + plaintext.len()].copy_from_slice(plaintext);
 

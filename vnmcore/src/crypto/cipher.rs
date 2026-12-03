@@ -117,6 +117,7 @@ fn derive_subkey_32(k_master: &[u8; 32], context: &str) -> [u8; 32] {
     blake3::derive_key(context, k_master)
 }
 
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct TripleKeys {
     k1: [u8; 32],  // XChaCha20-Poly1305
     k2: [u8; 32],  // DeoxysII256

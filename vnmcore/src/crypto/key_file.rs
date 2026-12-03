@@ -158,7 +158,7 @@ pub fn encode_key_file_protected(
         kdf.salt = hex::encode(&salt);
         derive_key(passphrase, &kdf)?
     };
-    let enc_key = Zeroizing::new(derived.as_array_32().unwrap());
+    let enc_key = derived.as_array_32().unwrap();
 
     // Encrypt private material: x25519_sk(32) || mlkem_seed(64) = 96 bytes
     let mut plaintext = Zeroizing::new(Vec::with_capacity(96));
@@ -274,7 +274,7 @@ pub fn decode_key_file_with_passphrase(data: &[u8], passphrase: &[u8]) -> Result
         kdf.salt = hex::encode(salt);
         derive_key(passphrase, &kdf)?
     };
-    let enc_key = Zeroizing::new(derived.as_array_32().unwrap());
+    let enc_key = derived.as_array_32().unwrap();
 
     let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
     let aad = protect_aad(version, &data[..OFF_PRIV_START + 65]);

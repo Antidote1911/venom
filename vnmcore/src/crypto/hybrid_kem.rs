@@ -20,6 +20,7 @@
 //! BLAKE3's derive_key() hashes the context string with a distinct IV, providing
 //! stronger domain separation than prepending a label to a plain hash input.
 
+use zeroize::Zeroizing;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519Pub, StaticSecret};
 
 
@@ -55,6 +56,14 @@ pub struct HybridPrivateKey {
     pub public: HybridPublicKey,
 }
 
+impl Drop for HybridPrivateKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.x25519_sk.zeroize();
+        self.mlkem_seed.zeroize();
+    }
+}
+
 impl HybridPrivateKey {
     pub fn fingerprint(&self) -> [u8; 8] { self.public.fingerprint() }
 }
@@ -87,7 +96,7 @@ pub struct HybridCiphertext {
     pub x25519_eph_pk: [u8; X25519_PK_SIZE],
     pub mlkem_ct:      [u8; CT_SIZE],
     /// 32-byte shared secret — used as AEAD key to wrap K_master.
-    pub shared_secret: [u8; 32],
+    pub shared_secret: Zeroizing<[u8; 32]>,
 }
 
 /// Encapsulate a shared secret for `recipient`.
@@ -97,11 +106,12 @@ pub fn encapsulate(recipient: &HybridPublicKey) -> Result<HybridCiphertext> {
     let eph_sk = EphemeralSecret::random_from_rng(rand::thread_rng());
     let eph_pk = X25519Pub::from(&eph_sk);
     let recipient_x25519 = X25519Pub::from(recipient.x25519_pk);
-    let x25519_shared: [u8; 32] = eph_sk.diffie_hellman(&recipient_x25519).to_bytes();
+    let x25519_shared = Zeroizing::new(eph_sk.diffie_hellman(&recipient_x25519).to_bytes());
     let x25519_eph_pk_bytes = eph_pk.to_bytes();
 
     // ML-KEM-1024
     let (mlkem_ct, mlkem_ss) = crate::crypto::kem::encapsulate(&recipient.mlkem_ek)?;
+    let mlkem_ss = Zeroizing::new(mlkem_ss);
 
     // Combine
     let shared_secret = combine(&x25519_shared, &mlkem_ss, &x25519_eph_pk_bytes, &mlkem_ct);
@@ -118,14 +128,14 @@ pub fn decapsulate(
     private:       &HybridPrivateKey,
     x25519_eph_pk: &[u8; X25519_PK_SIZE],
     mlkem_ct:      &[u8; CT_SIZE],
-) -> Result<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>> {
     // X25519
     let sk = StaticSecret::from(private.x25519_sk);
     let eph_pk = X25519Pub::from(*x25519_eph_pk);
-    let x25519_shared: [u8; 32] = sk.diffie_hellman(&eph_pk).to_bytes();
+    let x25519_shared = Zeroizing::new(sk.diffie_hellman(&eph_pk).to_bytes());
 
     // ML-KEM-1024
-    let mlkem_ss = crate::crypto::kem::decapsulate(&private.mlkem_seed, mlkem_ct)?;
+    let mlkem_ss = Zeroizing::new(crate::crypto::kem::decapsulate(&private.mlkem_seed, mlkem_ct)?);
 
     Ok(combine(&x25519_shared, &mlkem_ss, x25519_eph_pk, mlkem_ct))
 }
@@ -136,11 +146,11 @@ fn combine(
     mlkem_ss:   &[u8; 32],
     eph_pk:     &[u8; 32],
     mlkem_ct:   &[u8; CT_SIZE],
-) -> [u8; 32] {
-    let mut ikm = Vec::with_capacity(32 + 32 + 32 + CT_SIZE);
+) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(32 + 32 + 32 + CT_SIZE));
     ikm.extend_from_slice(x25519_ss);
     ikm.extend_from_slice(mlkem_ss);
     ikm.extend_from_slice(eph_pk);
     ikm.extend_from_slice(mlkem_ct.as_ref());
-    blake3::derive_key("venom:hybrid:v1", &ikm)
+    Zeroizing::new(blake3::derive_key("venom:hybrid:v1", &ikm))
 }
