@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "aead"
-version = "0.6.0-rc.10"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b657e772794c6b04730ea897b66a058ccd866c16d1967da05eeeecec39043fe"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
  "inout",
@@ -191,9 +191,9 @@ dependencies = [
 
 [[package]]
 name = "chacha20poly1305"
-version = "0.11.0-rc.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c9ed179664f12fd6f155f6dd632edf5f3806d48c228c67ff78366f2a0eb6b5e"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
  "chacha20",
@@ -352,13 +352,13 @@ dependencies = [
 
 [[package]]
 name = "deoxys"
-version = "0.2.0-rc.3"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cb5efc49a3af2efb079e9c9d1cfad0201ea65c2a6f1a4eb1ede501593d2ddb8"
+checksum = "70b61c5476bec076fc3266d584d5f889da1fbed793fd252ab1ef807964ee4197"
 dependencies = [
  "aead",
  "aes",
- "subtle",
+ "ctutils",
 ]
 
 [[package]]
@@ -395,15 +395,15 @@ dependencies = [
 
 [[package]]
 name = "eax"
-version = "0.6.0-rc.3"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "595bc3ca93cca1050153d22123b8ee854ec916268cc4f8cdd7d9d51ccbe05d42"
+checksum = "0e576f1e6a494c9dff641883eb55c1a30322977f8d48e059decbe55d5c02fb16"
 dependencies = [
  "aead",
  "cipher",
  "cmac",
  "ctr",
- "subtle",
+ "ctutils",
 ]
 
 [[package]]

@@ -154,9 +154,9 @@ returned to the free list. Deleted files leave no recoverable ciphertext.
 
 | Crate | Algorithm | Notes |
 |-------|-----------|-------|
-| `chacha20poly1305 0.11-rc.3` | XChaCha20-Poly1305 (192-bit nonce) | RustCrypto, kept up to date |
-| `deoxys 0.2.0-rc.3` | Deoxys-II-256 AEAD (120-bit nonce) | RustCrypto, standalone cipher + Triple layer 2 |
-| `eax 0.6.0-rc.3` | EAX mode (CTR + OMAC) | RustCrypto, used with `Serpent256` newtype |
+| `chacha20poly1305 0.11` | XChaCha20-Poly1305 (192-bit nonce) | RustCrypto, kept up to date |
+| `deoxys 0.2` | Deoxys-II-256 AEAD (120-bit nonce) | RustCrypto, standalone cipher + Triple layer 2 |
+| `eax 0.6` | EAX mode (CTR + OMAC) | RustCrypto, used with `Serpent256` newtype |
 | `serpent 0.6.0` | Serpent block cipher (128-bit blocks, 256-bit key via `Serpent256` newtype) | RustCrypto; used in EAX mode for both standalone cipher and Triple layer 3 |
 | `cipher 0.5` | `BlockCipherEncrypt`, `BlockCipherEncClosure` traits | RustCrypto |
 | `hybrid-array 0.4` | `Array<u8, U16>` block type, typenum bounds | RustCrypto |
