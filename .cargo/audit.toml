@@ -1,0 +1,7 @@
+# cargo audit configuration (CI runs `cargo audit --deny warnings`).
+[advisories]
+ignore = [
+    # paste: unmaintained. Compile-time proc-macro only, pulled in by
+    # winfsp 0.13 (latest release, Windows only); no maintained fork in use.
+    "RUSTSEC-2024-0436",
+]

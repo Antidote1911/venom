@@ -72,7 +72,7 @@ impl HybridPrivateKey {
 pub fn generate() -> HybridPrivateKey {
     // X25519 keypair
     let x25519_sk_bytes = {
-        let sk = StaticSecret::random_from_rng(rand::thread_rng());
+        let sk = StaticSecret::random();
         sk.to_bytes()
     };
     let x25519_pk: [u8; 32] = {
@@ -103,7 +103,7 @@ pub struct HybridCiphertext {
 /// The caller uses `shared_secret` to AEAD-wrap K_master.
 pub fn encapsulate(recipient: &HybridPublicKey) -> Result<HybridCiphertext> {
     // X25519 ephemeral
-    let eph_sk = EphemeralSecret::random_from_rng(rand::thread_rng());
+    let eph_sk = EphemeralSecret::random();
     let eph_pk = X25519Pub::from(&eph_sk);
     let recipient_x25519 = X25519Pub::from(recipient.x25519_pk);
     let x25519_shared = Zeroizing::new(eph_sk.diffie_hellman(&recipient_x25519).to_bytes());
