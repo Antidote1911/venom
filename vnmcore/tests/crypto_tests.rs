@@ -171,3 +171,49 @@ fn triple_container_create_open() {
     assert_eq!(c.label.as_deref(), Some("triple test"));
     std::fs::remove_file(&path).ok();
 }
+
+/// Protected .key files: created 0600, public header authenticated.
+#[test]
+fn protected_key_file_mode_and_header_binding() {
+    use vnmcore::crypto::hybrid_kem::generate;
+    use vnmcore::crypto::key_file::{read_key_file_protected, write_key_file_protected};
+    let path = std::env::temp_dir().join(format!("vnm_keyfile_{}.key", std::process::id()));
+    let key = generate();
+    write_key_file_protected(&path, &key, "alice", b"pass", 0).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let kf = read_key_file_protected(&path, b"pass").unwrap();
+    assert_eq!(kf.label, "alice");
+    assert_eq!(kf.key.x25519_sk, key.x25519_sk);
+
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[16] ^= 1; // label
+    std::fs::write(&path, &raw).unwrap();
+    assert!(read_key_file_protected(&path, b"pass").is_err(), "tampered label must be rejected");
+    std::fs::remove_file(&path).ok();
+}
+
+/// Version-1 protected .key files (constant AAD) are still readable.
+#[test]
+fn protected_key_file_v1_still_readable() {
+    use vnmcore::container::kdf_params_for_profile;
+    use vnmcore::crypto::hybrid_kem::generate;
+    use vnmcore::crypto::key_file::{decode_key_file_with_passphrase, encode_key_file_protected};
+    let key = generate();
+    let mut data = encode_key_file_protected(&key, "old", b"pass", 0).unwrap();
+    // Rebuild the private block the way version 1 did.
+    data[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut kdf = kdf_params_for_profile("interactive");
+    kdf.salt = hex::encode(&data[1689..1753]);
+    let k = derive_key(b"pass", &kdf).unwrap().as_array_32().unwrap();
+    let mut plain = key.x25519_sk.to_vec();
+    plain.extend_from_slice(&key.mlkem_seed);
+    let enc = encrypt_block(&k, CipherAlgorithm::XChaCha20Poly1305, b"vnm:key:protect:v1", &plain).unwrap();
+    data.truncate(1754);
+    data.extend_from_slice(&enc);
+    let kf = decode_key_file_with_passphrase(&data, b"pass").unwrap();
+    assert_eq!(kf.key.mlkem_seed, key.mlkem_seed);
+}

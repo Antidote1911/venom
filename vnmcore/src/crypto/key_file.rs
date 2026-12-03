@@ -27,9 +27,19 @@
 //!   [1754..1898] encrypt_block(
 //!                    derived_key,
 //!                    XChaCha20-Poly1305,
-//!                    aad = b"vnm:key:protect:v1",
+//!                    aad,
 //!                    x25519_sk(32) || mlkem_seed(64)
 //!                ) = 32 (VNMB) + 96 (plaintext) + 16 (tag) = 144 bytes
+//!
+//!   aad, version 2 (written since format v3):
+//!       b"vnm:key:protect:v2" || file[0..1754]
+//!     — the whole public header, public keys, salt and KDF profile are
+//!       authenticated: changing the label, fingerprint, public keys or
+//!       version makes the passphrase fail.
+//!   aad, version 1 (older files, still read): b"vnm:key:protect:v1"
+//!
+//! Files holding private material are created with mode 0600 from the start
+//! (temporary file in the same directory, then rename).
 //!
 //! ## .pub file — public portion only (1688 bytes, safe to share)
 //!
@@ -49,12 +59,28 @@ use crate::container::{CipherAlgorithm, kdf_params_for_profile};
 use crate::crypto::{derive_key, encrypt_block, decrypt_block};
 use crate::crypto::hybrid_kem::{HybridPrivateKey, HybridPublicKey};
 use crate::crypto::kem::EK_SIZE;
+use zeroize::Zeroizing;
 
 const KEY_MAGIC:    &[u8; 4] = b"VKEY";
 const PUB_MAGIC:    &[u8; 4] = b"VPUB";
+/// Version of unprotected .key and .pub files.
 const FILE_VERSION: u32       = 1;
+/// Version of protected .key files whose AAD covers the public header.
+const PROTECTED_VERSION: u32  = 2;
 const CIPHER:       CipherAlgorithm = CipherAlgorithm::XChaCha20Poly1305;
-const PROTECT_AAD:  &[u8]    = b"vnm:key:protect:v1";
+const PROTECT_AAD_V1: &[u8]  = b"vnm:key:protect:v1";
+const PROTECT_AAD_V2: &[u8]  = b"vnm:key:protect:v2";
+
+/// AAD of the encrypted private block, by file version.
+fn protect_aad(version: u32, file_prefix: &[u8]) -> Vec<u8> {
+    if version >= PROTECTED_VERSION {
+        let mut aad = PROTECT_AAD_V2.to_vec();
+        aad.extend_from_slice(file_prefix);
+        aad
+    } else {
+        PROTECT_AAD_V1.to_vec()
+    }
+}
 
 // Fixed offsets common to all .key files
 const OFF_X25519_PK:  usize = 88;
@@ -117,6 +143,7 @@ pub fn encode_key_file_protected(
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(KEY_FILE_PROTECTED_SIZE);
     write_public_header(&mut buf, KEY_MAGIC, &key.public, label, now());
+    buf[4..8].copy_from_slice(&PROTECTED_VERSION.to_le_bytes());
     buf.push(1u8); // protected = true
 
     // Argon2id salt
@@ -131,13 +158,14 @@ pub fn encode_key_file_protected(
         kdf.salt = hex::encode(&salt);
         derive_key(passphrase, &kdf)?
     };
-    let enc_key: [u8; 32] = derived.as_array_32().unwrap();
+    let enc_key = Zeroizing::new(derived.as_array_32().unwrap());
 
     // Encrypt private material: x25519_sk(32) || mlkem_seed(64) = 96 bytes
-    let mut plaintext = Vec::with_capacity(96);
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(96));
     plaintext.extend_from_slice(&key.x25519_sk);
     plaintext.extend_from_slice(&key.mlkem_seed);
-    let enc = encrypt_block(&enc_key, CIPHER, PROTECT_AAD, &plaintext)?;
+    let aad = protect_aad(PROTECTED_VERSION, &buf);
+    let enc = encrypt_block(&enc_key, CIPHER, &aad, &plaintext)?;
     buf.extend_from_slice(&enc);
 
     Ok(buf)
@@ -246,10 +274,12 @@ pub fn decode_key_file_with_passphrase(data: &[u8], passphrase: &[u8]) -> Result
         kdf.salt = hex::encode(salt);
         derive_key(passphrase, &kdf)?
     };
-    let enc_key: [u8; 32] = derived.as_array_32().unwrap();
+    let enc_key = Zeroizing::new(derived.as_array_32().unwrap());
 
-    let plain = decrypt_block(&enc_key, CIPHER, PROTECT_AAD, enc)
-        .map_err(|_| VnmError::AuthenticationFailed)?;
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let aad = protect_aad(version, &data[..OFF_PRIV_START + 65]);
+    let plain = Zeroizing::new(decrypt_block(&enc_key, CIPHER, &aad, enc)
+        .map_err(|_| VnmError::AuthenticationFailed)?);
 
     if plain.len() < 96 {
         return Err(VnmError::InvalidFormat("decrypted private key too short".into()));
@@ -285,16 +315,35 @@ pub fn decode_pub_file(data: &[u8]) -> Result<PubFileData> {
 // ── File I/O ──────────────────────────────────────────────────────────────────
 
 pub fn write_key_file(path: &Path, key: &HybridPrivateKey, label: &str) -> Result<()> {
-    std::fs::write(path, encode_key_file(key, label)).map_err(VnmError::Io)?;
-    chmod600(path);
-    Ok(())
+    write_private_file(path, &Zeroizing::new(encode_key_file(key, label)))
 }
 
 pub fn write_key_file_protected(path: &Path, key: &HybridPrivateKey, label: &str, passphrase: &[u8], kdf_profile: u8) -> Result<()> {
-    let data = encode_key_file_protected(key, label, passphrase, kdf_profile)?;
-    std::fs::write(path, &data).map_err(VnmError::Io)?;
-    chmod600(path);
-    Ok(())
+    write_private_file(path, &encode_key_file_protected(key, label, passphrase, kdf_profile)?)
+}
+
+/// Write a file holding private material: created with mode 0600 from the
+/// start (never readable by others, whatever the umask), written to a
+/// temporary file in the same directory, synced, then renamed into place.
+fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() { let _ = std::fs::remove_file(&tmp); }
+    written.map_err(VnmError::Io)
 }
 
 pub fn write_pub_file(path: &Path, pub_key: &HybridPublicKey, label: &str, created_at: u64) -> Result<()> {
@@ -326,10 +375,3 @@ pub fn fp_display(fp: &[u8; 8]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
-fn chmod600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-}
