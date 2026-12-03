@@ -4,11 +4,16 @@ use serde::{Deserialize, Serialize};
 pub const CHUNK_SIZE: usize = 30_000;
 
 /// Max continuation-slot ids stored directly in the head FileBlock before
-/// spilling into a FileIndexBlock chain (~4 000 × 30 KB ≈ 120 MB per head).
-pub const MAX_DIRECT_SLOTS: usize = 4_000;
+/// spilling into a FileIndexBlock chain.
+///
+/// The head already carries up to CHUNK_SIZE bytes of inline data, which
+/// leaves about 2.6 KB of the slot payload: 256 ids × 9 bytes (worst-case
+/// MessagePack u64) = 2 304 bytes fits with room for the field names.
+pub const MAX_DIRECT_SLOTS: usize = 256;
 
-/// Max slot ids per FileIndexBlock (fills ~32 KB payload / 8 bytes each).
-pub const MAX_INDEX_SLOTS: usize = 4_080;
+/// Max slot ids per FileIndexBlock: 3 000 × 9 bytes (worst-case MessagePack
+/// u64) = 27 KB, under SLOT_PAYLOAD_CAPACITY.
+pub const MAX_INDEX_SLOTS: usize = 3_000;
 
 /// Serialized-size budget for one DirectoryBlock, kept under
 /// SLOT_PAYLOAD_CAPACITY with a margin for the `next` field.

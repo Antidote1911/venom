@@ -183,6 +183,32 @@ pub mod driver {
         }
     }
 
+    /// Split continuation ids between the head (first MAX_DIRECT_SLOTS) and a
+    /// freshly written index chain for the rest.
+    fn split_index(container: &VnmContainer, all_cont: Vec<u64>) -> Result<(Vec<u64>, Option<u64>), i32> {
+        if all_cont.len() <= MAX_DIRECT_SLOTS { return Ok((all_cont, None)); }
+        let chain = write_index_chain(container, &all_cont[MAX_DIRECT_SLOTS..])?;
+        Ok((all_cont[..MAX_DIRECT_SLOTS].to_vec(), chain))
+    }
+
+    /// Free every slot of the node at `slot`: a file's head, continuation
+    /// slots and index chain, or every block of an (empty) directory chain.
+    fn free_node_tree(container: &VnmContainer, slot: u64) {
+        match container.read_node(slot) {
+            Ok(VaultNode::File(_)) => {
+                if let Ok((_, chain, map)) = build_slot_map(container, slot) {
+                    for id in map.into_iter().flatten() { container.free_node(id); }
+                    free_index_chain(container, chain);
+                }
+                container.free_node(slot);
+            }
+            Ok(VaultNode::Directory(_)) => {
+                if container.dir_free(slot).is_err() { container.free_node(slot); }
+            }
+            _ => container.free_node(slot),
+        }
+    }
+
     /// Write a chain of FileIndexBlock slots for the given slice of slot ids.
     /// Returns the head of the chain (or None if slice is empty).
     fn write_index_chain(container: &VnmContainer, ids: &[u64]) -> Result<Option<u64>, i32> {
@@ -388,13 +414,7 @@ pub mod driver {
 
                 // Free old index chain, build new one
                 free_index_chain(&container, of.index_chain);
-                let (data_slots, new_chain) = if all_cont.len() <= MAX_DIRECT_SLOTS {
-                    (all_cont, None)
-                } else {
-                    let overflow = &all_cont[MAX_DIRECT_SLOTS..];
-                    let chain = write_index_chain(&container, overflow)?;
-                    (all_cont[..MAX_DIRECT_SLOTS].to_vec(), chain)
-                };
+                let (data_slots, new_chain) = split_index(&container, all_cont)?;
 
                 of.index_chain = new_chain;
                 container.update_node(of.head_slot, &VaultNode::File(FileBlock {
@@ -473,12 +493,7 @@ pub mod driver {
             let removed = self.dir_remove_entry(p_slot, name)?;
             // Evict any open handles for this head slot
             self.open_files.retain(|_, of| of.head_slot != removed);
-            if let Ok(VaultNode::File(fb)) = self.container.read_node(removed) {
-                // Free continuation slots
-                for id in &fb.data_slots { self.container.free_node(*id); }
-                free_index_chain(&self.container, fb.index_chain);
-            }
-            self.container.free_node(removed);
+            free_node_tree(&self.container, removed);
             self.inodes.write().unwrap().remove_slot(removed);
             Ok(())
         }
@@ -492,7 +507,8 @@ pub mod driver {
                 _                       => NodeKind::File,
             };
             if let Some(old) = self.container.dir_remove(np_slot, |e| e.name == newname).map_err(|_| EIO)? {
-                self.container.free_node(old.slot);
+                self.open_files.retain(|_, of| of.head_slot != old.slot);
+                free_node_tree(&self.container, old.slot);
                 self.inodes.write().unwrap().remove_slot(old.slot);
             }
             self.container.dir_add(np_slot, DirEntry { name: newname.to_string(), slot: moved, kind }).map_err(|_| EIO)
@@ -636,25 +652,25 @@ pub mod driver {
 
             // No open handle — do it on disk directly
             let head_slot = self.slot_of_ino(ino).ok_or(ENOENT)?;
-            let fb = match self.container.read_node(head_slot).map_err(|_| EIO)? {
+            let container = Arc::clone(&self.container);
+            let fb = match container.read_node(head_slot).map_err(|_| EIO)? {
                 VaultNode::File(f) => f,
                 _ => return Err(EIO),
             };
             if new_size < fb.total_size {
-                let n_chunks = if new_size == 0 { 0 } else { (new_size as usize + CHUNK_SIZE - 1) / CHUNK_SIZE };
-                // Free excess continuation slots
-                if fb.data_slots.len() > n_chunks.saturating_sub(1) {
-                    for &id in &fb.data_slots[n_chunks.saturating_sub(1)..] {
-                        self.container.free_node(id);
-                    }
+                let n_chunks = if new_size == 0 { 0 } else { (new_size as usize).div_ceil(CHUNK_SIZE) };
+                let (_, old_chain, mut slot_map) = build_slot_map(&container, head_slot)?;
+                // Free continuation slots past the new end (slot_map[0] is the head).
+                for id in slot_map.drain(n_chunks.max(1).min(slot_map.len())..).flatten() {
+                    container.free_node(id);
                 }
-                free_index_chain(&self.container, fb.index_chain);
-                let new_cont: Vec<u64> = fb.data_slots[..n_chunks.saturating_sub(1).min(fb.data_slots.len())].to_vec();
+                free_index_chain(&container, old_chain);
+                let kept: Vec<u64> = slot_map.into_iter().skip(1).flatten().collect();
+                let (data_slots, index_chain) = split_index(&container, kept)?;
                 let mut data = fb.data;
-                if n_chunks == 0 { data.clear(); } else { data.truncate(new_size as usize); }
-                self.container.update_node(head_slot, &VaultNode::File(FileBlock {
-                    kind: NodeKind::File, total_size: new_size,
-                    data_slots: new_cont, index_chain: None, data,
+                data.truncate(new_size.min(CHUNK_SIZE as u64) as usize);
+                container.update_node(head_slot, &VaultNode::File(FileBlock {
+                    kind: NodeKind::File, total_size: new_size, data_slots, index_chain, data,
                 })).map_err(|_| EIO)?;
             } else {
                 self.container.update_node(head_slot, &VaultNode::File(FileBlock {
@@ -1033,7 +1049,6 @@ pub mod driver {
             assert_eq!(fuse.op_read(new_ino, fh2, 0, 1024).unwrap(), b"data");
             std::fs::remove_file(&path).ok();
         }
-
         fn setup_sized(label: &str, size: u64, cipher: CipherAlgorithm) -> (Arc<VnmContainer>, VenomFuse, std::path::PathBuf) {
             let path = tmp(label);
             let _ = std::fs::remove_file(&path);
@@ -1042,6 +1057,91 @@ pub mod driver {
             ).unwrap());
             let fuse = VenomFuse::new(c.clone());
             (c, fuse, path)
+        }
+
+        fn pattern(len: usize) -> Vec<u8> {
+            (0..len).map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_right(13) as u8).collect()
+        }
+
+        /// Write `len` bytes, drop the FUSE layer, remount and read everything back.
+        fn big_file_roundtrip(label: &str, len: usize, cipher: CipherAlgorithm) {
+            let size = (len as u64 * 11 / 10) + 16 * MB;
+            let (c, mut fuse, path) = setup_sized(label, size, cipher);
+            let payload = pattern(len);
+            let (ino, fh) = fuse.op_create(ROOT_INO, "big.bin").unwrap();
+            for (i, part) in payload.chunks(MB as usize).enumerate() {
+                fuse.op_write(ino, fh, i as i64 * MB as i64, part).unwrap();
+            }
+            fuse.op_release(fh).unwrap();
+            drop(fuse);
+
+            let mut fuse = VenomFuse::new(c.clone());
+            let (ino, node) = fuse.op_lookup(ROOT_INO, "big.bin").unwrap();
+            match node { VaultNode::File(fb) => assert_eq!(fb.total_size, len as u64), _ => panic!() }
+            let fh = fuse.op_open(ino).unwrap();
+            for (i, part) in payload.chunks(MB as usize).enumerate() {
+                let back = fuse.op_read(ino, fh, i as i64 * MB as i64, MB as u32).unwrap();
+                assert!(back == part, "mismatch in MiB {i}");
+            }
+            fuse.op_release(fh).unwrap();
+
+            // Deleting the file must give every slot back.
+            let free_before = c.store.free.lock().unwrap().len();
+            fuse.op_unlink(ROOT_INO, "big.bin").unwrap();
+            let freed = c.store.free.lock().unwrap().len() - free_before;
+            let chunks = len.div_ceil(CHUNK_SIZE);
+            assert!(freed >= chunks, "freed {freed} slots, file had {chunks} chunks");
+            std::fs::remove_file(&path).ok();
+        }
+
+        #[test]
+        fn file_40mb_xchacha() { big_file_roundtrip("big40_x", 40 * MB as usize, CipherAlgorithm::XChaCha20Poly1305); }
+
+        #[test]
+        fn file_40mb_triple() { big_file_roundtrip("big40_t", 40 * MB as usize, CipherAlgorithm::Triple); }
+
+        /// > MAX_DIRECT_SLOTS + MAX_INDEX_SLOTS chunks: needs two index blocks.
+        #[test]
+        fn file_spanning_several_index_blocks() {
+            let len = (MAX_DIRECT_SLOTS + MAX_INDEX_SLOTS + 50) * CHUNK_SIZE;
+            big_file_roundtrip("big_idx", len, CipherAlgorithm::XChaCha20Poly1305);
+        }
+
+        #[test]
+        #[ignore = "slow: 1 GiB file (cargo test -- --ignored)"]
+        fn file_1gb() { big_file_roundtrip("big1g", 1024 * MB as usize, CipherAlgorithm::XChaCha20Poly1305); }
+
+        #[test]
+        fn file_shrink_frees_index_chain() {
+            let (c, mut fuse, path) = setup_sized("shrink", 32 * MB, CipherAlgorithm::XChaCha20Poly1305);
+            let len = (MAX_DIRECT_SLOTS + 100) * CHUNK_SIZE;
+            let (ino, fh) = fuse.op_create(ROOT_INO, "s.bin").unwrap();
+            fuse.op_write(ino, fh, 0, &pattern(len)).unwrap();
+            fuse.op_release(fh).unwrap();
+            let free_full = c.store.free.lock().unwrap().len();
+            fuse.op_setattr_size(ino, None, 10).unwrap();
+            let fh = fuse.op_open(ino).unwrap();
+            assert_eq!(fuse.op_read(ino, fh, 0, 100).unwrap(), pattern(10));
+            fuse.op_release(fh).unwrap();
+            let freed = c.store.free.lock().unwrap().len() - free_full;
+            assert!(freed >= MAX_DIRECT_SLOTS + 99, "freed only {freed}");
+            std::fs::remove_file(&path).ok();
+        }
+
+        #[test]
+        fn file_shrink_keeps_data_held_by_index_chain() {
+            let (_c, mut fuse, path) = setup_sized("shrink_keep", 32 * MB, CipherAlgorithm::XChaCha20Poly1305);
+            let len = (MAX_DIRECT_SLOTS + 100) * CHUNK_SIZE;
+            let keep = (MAX_DIRECT_SLOTS + 50) * CHUNK_SIZE + 123;
+            let payload = pattern(len);
+            let (ino, fh) = fuse.op_create(ROOT_INO, "k.bin").unwrap();
+            fuse.op_write(ino, fh, 0, &payload).unwrap();
+            fuse.op_release(fh).unwrap();
+            fuse.op_setattr_size(ino, None, keep as u64).unwrap();
+            let fh = fuse.op_open(ino).unwrap();
+            let back = fuse.op_read(ino, fh, 0, len as u32).unwrap();
+            assert!(back == payload[..keep], "content after shrink differs");
+            std::fs::remove_file(&path).ok();
         }
 
         fn many_files(label: &str, n: usize) {
