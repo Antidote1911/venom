@@ -29,12 +29,15 @@ indistinguishable from encrypted data, enabling plausible deniability.
 
 ### Cipher algorithms
 
-| ID | Algorithm | Nonce | Tag | Overhead | Notes |
+| ID | Algorithm | Nonce | Tag | Overhead per slot | Notes |
 |---:|-----------|------:|----:|--------:|-------|
-| 0 | XChaCha20-Poly1305 | 192 bit | 16 B | 48 B | Default; birthday bound 2⁹⁶ |
-| 1 | Deoxys-II-256 | 120 bit | 16 B | 39 B | CAESAR "defense in depth" finalist |
-| 2 | Serpent-256-EAX | 128 bit | 16 B | 40 B | EAX = CTR + OMAC (Serpent-based) |
-| 3 | Triple (cascade) | 55 B (3×) | 48 B | 111 B | XChaCha20-Poly1305 → Deoxys-II-256 → Serpent-256-EAX (3 layers) |
+| 0 | XChaCha20-Poly1305 | 192 bit | 16 B | 40 B | Default; birthday bound 2⁹⁶ |
+| 1 | Deoxys-II-256 | 120 bit | 16 B | 31 B | CAESAR "defense in depth" finalist |
+| 2 | Serpent-256-EAX | 128 bit | 16 B | 32 B | EAX = CTR + OMAC (Serpent-based) |
+| 3 | Triple (cascade) | 55 B (3×) | 48 B | 103 B | XChaCha20-Poly1305 → Deoxys-II-256 → Serpent-256-EAX (3 layers) |
+
+Overhead = nonce + tag of a sealed block (FORMAT.md §7.2); `.key` files add
+an 8-byte VNMB envelope.
 
 ---
 
@@ -181,7 +184,7 @@ chunks in memory per open file regardless of file size.
 
 ## Key files
 
-Venom uses hybrid keypairs stored in `~/.config/venom/keys/` **or directly on a USB drive**.
+Venom uses hybrid keypairs stored in the local key store (`<config>/keys/`, where `<config>` is `$XDG_CONFIG_HOME/venom`, `~/.config/venom` or `%APPDATA%\venom`) **or directly on a USB drive**.
 
 | Extension | Content |
 |-----------|---------|

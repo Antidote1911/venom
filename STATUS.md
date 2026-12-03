@@ -17,13 +17,13 @@ each with their own credential (password or post-quantum hybrid private key).
 venom/
 ├── vnmcore/      Core library: crypto, slot store, virtual filesystem, OS drivers
 │   ├── src/
-│   │   ├── container/   header v1, CipherAlgorithm (4 ciphers), KdfParams, recipient slots
+│   │   ├── container/   header v3, CipherAlgorithm (4 ciphers), KdfParams, recipient slots
 │   │   ├── crypto/      Argon2id KDF, XChaCha20 / Deoxys-II-256 / Serpent-256-EAX / Triple,
 │   │   │                hybrid_kem (X25519 + ML-KEM-1024), key file format
 │   │   ├── storage/     SlotStore (per-slot BLAKE3 key derivation, BLAKE3 Merkle tree),
 │   │   ├── storage/     SlotStore, VaultNode, DirectoryBlock, FileBlock
 │   │   └── fs/          VnmContainer API, engine (shared op_* layer), FUSE (Unix), WinFSP (Windows)
-│   ├── tests/           54 integration tests
+│   ├── tests/           56 integration tests
 │   └── examples/        mount_test — diagnostic CLI tool
 └── venom/        Qt6/C++20 frontend
     └── src/
@@ -190,7 +190,7 @@ container.read_node / write_node / update_node / free_node / flush
 
 ### FUSE driver — Linux / macOS (`fs/fuse.rs`)
 
-- [x] Thin `fuser::Filesystem` adapter over the engine; `FOPEN_DIRECT_IO`
+- [x] Thin `fuser 0.19` `Filesystem` adapter over the engine; `FOPEN_DIRECT_IO`; no libfuse needed to build
 - [x] `mount_with(…, on_mounted)`: the callback runs only once the kernel mount succeeded
 - [x] `statfs` in slot units (`df` shows the real capacity)
 - [x] Forward secrecy: freed slots overwritten; mount options hardened
@@ -212,13 +212,13 @@ container.read_node / write_node / update_node / free_node / flush
 
 | Suite | Count | Covers |
 |-------|------:|--------|
-| `crypto_tests` | 14 | XChaCha20 / Deoxys-II-256 / Serpent-256-EAX / Triple AEAD, wrong key, AAD binding, tamper, KDF, Triple container create/open |
+| `crypto_tests` | 16 | XChaCha20 / Deoxys-II-256 / Serpent-256-EAX / Triple AEAD, wrong key, AAD binding, tamper, KDF, Triple container create/open |
 | `container_tests` | 21 | create/open (all 4 ciphers), wrong password, CRUD, persistence, hidden volume, hybrid KEM, add recipient, multiple recipients, key file passphrase, rollback detection, Merkle verification, Merkle tamper detection |
 | `deniability_tests` | 8 | same size / capacity with or without hidden volume, no plaintext marker, slot entropy, protected mode, v1 rejected |
 | `recipient_tests` | 6 | slot bound to container and index, authenticated header fields, key slot mask, `rotate_master_key` |
 | `robustness_tests` | 4 | incremental Merkle, crash + `open_recover`, torn allocation block, checkpoint |
 | `rollback_tests` | 1 | locked concurrent updates, corrupt state file is an error |
-| inline (`engine`, `merkle`, `locked_memory`) | 23 | file system operations, Merkle root format, one page per locked value |
+| inline (`engine`, `merkle`, `locked_memory`) | 23 (2 ignored: slow) | file system operations, Merkle root format, one page per locked value |
 
 ### GUI — Qt6/C++20
 
@@ -255,9 +255,9 @@ container.read_node / write_node / update_node / free_node / flush
 
 #### Key Manager
 - [x] **`Save to:` combo** — local store or any detected USB drive (`venom/` subfolder)
-- [x] Generating to USB: key saved to `<usb>/venom/<fingerprint>.key`, never to `~/.config/venom/keys/`
+- [x] Generating to USB: key saved to `<usb>/venom/<fingerprint>.key`, never to the local store
 - [x] Import dialog shows `*.key *.pub` by default
-- [x] Generate auto-saves to `~/.config/venom/keys/<fingerprint>.key`
+- [x] Generate auto-saves to `<config>/keys/<fingerprint>.key`
 
 ---
 
@@ -290,8 +290,9 @@ container.read_node / write_node / update_node / free_node / flush
 
 ### Testing & CI
 
-- [ ] Property-based tests, FUSE smoke test, benchmarks
-- [ ] GitHub Actions CI
+- [x] GitHub Actions CI (`.github/workflows/ci.yml`): Linux build + tests + clippy
+  `-D warnings`, Windows clippy of the WinFSP driver, Qt GUI build, `cargo audit --deny warnings`
+- [ ] Property-based tests, FUSE smoke test in CI, benchmarks
 
 ### Distribution
 

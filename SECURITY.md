@@ -133,7 +133,7 @@ parameters are not exposed.
 Private key material can be kept exclusively on a USB drive, never written to the host machine:
 
 - **Generate to USB**: the Key Manager saves `<fingerprint>.key` directly to `<usb>/venom/`
-  via `vnm_key_generate_to_dir()` — `~/.config/venom/keys/` is never touched.
+  via `vnm_key_generate_to_dir()` — the local key store is never touched.
 - **Mount from USB**: the GUI detects `.key` files on removable volumes via `QStorageInfo`
   and reads them in-place. The path is passed directly to the decryption routine; no copy
   is made on the host disk.
@@ -204,11 +204,12 @@ returned to the free list. Deleted files leave no recoverable ciphertext.
 | `cipher 0.5` | `BlockCipherEncrypt`, `BlockCipherEncClosure` traits | RustCrypto |
 | `hybrid-array 0.4` | `Array<u8, U16>` block type, typenum bounds | RustCrypto |
 | `ml-kem 0.3` | ML-KEM-1024 (FIPS 203) | RustCrypto, kept up to date |
-| `x25519-dalek 2` | X25519 ECDH | kept up to date |
+| `x25519-dalek 3` | X25519 ECDH (`curve25519-dalek 5`; 4.x had RUSTSEC-2026-0620) | kept up to date |
 | `argon2 0.5` | Argon2id (RFC 9106) | RustCrypto, kept up to date |
 | `blake3 1` | BLAKE3 — hashing, `derive_key()` (Triple subkeys, KEM combiner, per-slot keys), Merkle tree, fingerprints | kept up to date |
 | `zeroize` | Memory zeroing on drop | RustCrypto, kept up to date |
 | `libc` | `mlock(2)` / `munlock(2)` / `madvise(2)` | Unix only, for K_master swap and core-dump protection |
 
-Dependencies are reviewed on each update. `cargo audit` is recommended
-before any release build.
+Dependencies are reviewed on each update. CI runs `cargo audit --deny
+warnings` on every push; the only ignored advisory (`paste`, unmaintained,
+compile-time only, pulled in by `winfsp`) is justified in `.cargo/audit.toml`.

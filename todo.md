@@ -152,9 +152,18 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
 
 - [x] `create()` : bloc de commentaires de réflexion et code mort retirés
   (`encode_header_with_password`, version 3).
-- [ ] Documentation incohérente : tailles de slots 176/192/113, offsets
-  16376 contre 16632, 43 tests annoncés pour 35 réels.
-- [ ] Ajouter une CI GitHub Actions : build, tests, clippy, `cargo audit`.
+- [x] Documentation incohérente : tailles de slots 176/192/113, offsets
+  16376 contre 16632, 43 tests annoncés pour 35 réels. → Offsets et tailles
+  vérifiés contre le code (168 / 1 735 / 16 248 / 32 661) ; surcoût par
+  cipher du README aligné sur FORMAT.md ; nombres de tests à jour ;
+  BUILD.md (dossier, ciphers, format v3, dépendances) ; chemins `~/.config`
+  codés en dur remplacés.
+- [x] Ajouter une CI GitHub Actions : build, tests, clippy, `cargo audit`.
+  → `.github/workflows/ci.yml` (+ vérification Windows et build Qt).
+  `cargo audit` a trouvé, corrigés : `ctutils` 0.4.2 (comparaisons non
+  constantes en temps, dans la chaîne RustCrypto), `curve25519-dalek` 4.1.3
+  (→ `x25519-dalek` 3), `fuser` 0.14 unsound (→ 0.19, adaptateur porté),
+  `anyhow` unsound, `chacha20` / `der` yanked.
 
 ## Ordre conseillé
 

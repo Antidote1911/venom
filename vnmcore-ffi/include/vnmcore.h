@@ -236,7 +236,7 @@ char* vnm_key_generate_to_dir(
 
 /**
  * Generate a new hybrid keypair and save it automatically to
- * ~/.config/venom/keys/<fingerprint_hex>.key (directory created if absent).
+ * vnm_keys_dir()/<fingerprint_hex>.key (directory created if absent).
  * @param passphrase    Empty string for no passphrase protection
  * @param kdf_sensitive true = Sensitive profile (256 MiB), false = Interactive (64 MiB)
  * @return Heap-allocated path string (free with vnm_free_string), or NULL on error
@@ -264,7 +264,7 @@ bool vnm_key_read_info(
 
 /* ── Key store listing ───────────────────────────────────────────────────────── */
 
-/** Load all keys from ~/.config/venom/keys/. Caller must free with vnm_keylist_free. */
+/** Load all keys from vnm_keys_dir(). Caller must free with vnm_keylist_free. */
 VnmKeyList* vnm_keylist_load(void);
 
 /** Free a key list. */
