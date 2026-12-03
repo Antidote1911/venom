@@ -55,21 +55,33 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
 - [ ] `rollback.json` garde l'identifiant du volume caché après son montage :
   trace locale de son existence.
 
-## 3. Performances et robustesse des écritures
+## 3. Performances et robustesse des écritures — FAIT
 
-- [ ] **[confirmé : lenteur]** Les écritures sont très lentes (688 s pour
-  les trois sondes). Cause probable, non mesurée : recalcul complet de
-  l'arbre de Merkle (lecture de tous les slots utilisés) à chaque flush et à
-  chaque montage, alors que le commentaire annonce O(1).
-  → Mise à jour incrémentale du chemin feuille → racine ; corriger le
-  commentaire.
-- [ ] Aucun `fsync` ni écriture atomique : une coupure pendant un flush peut
-  corrompre le conteneur.
-- [ ] `free_slot` ignore l'erreur de `wipe`.
-- [ ] `SLOT_PAYLOAD_CAPACITY = SLOT_SIZE - 36` est faux : le surcoût réel est
-  de 52 octets (48 + 4), 115 en Triple (111 + 4).
-- [ ] Un mauvais mot de passe coûte jusqu'à 8 Argon2, plus ceux du volume
-  caché.
+- [x] Lenteur non reproduite en release : 200 Mo écrits en 0,23 s, montage
+  avec vérification Merkle 0,16 s, 2 000 petits fichiers en 1 s. Les 688 s
+  venaient sans doute des tests en debug. Le Merkle n'était recalculé qu'au
+  démontage, pas à chaque flush.
+- [x] Merkle incrémental : feuilles en mémoire, mises à jour à chaque
+  écriture ; la racine se recalcule sans relire le disque. Le montage relit
+  toujours tout (c'est la vérification). Commentaire « O(1) » corrigé.
+- [x] **Perte de données silencieuse après un plantage (constatée)** : le
+  bitmap n'était écrit qu'au démontage ; après un `kill -9`, les slots écrits
+  pendant la session étaient marqués libres et réutilisés par les écritures
+  suivantes. Désormais : point de sauvegarde à la fermeture d'un fichier
+  (au plus toutes les 2 s), `fsync(2)` et démontage durables (`sync_data`
+  avant et après le bloc d'allocation).
+- [x] Bloc d'allocation illisible : n'est plus traité comme « tout libre »
+  (`AllocationBlockCorrupted`). `VnmContainer::open_recover` reconstruit
+  l'allocation depuis l'arborescence (sert aussi de fsck : libère les
+  orphelins) et répare un Merkle incohérent après plantage.
+- [x] `free_slot` / `free_node` renvoient l'erreur de `wipe` (EIO côté FUSE).
+- [x] `SLOT_PAYLOAD_CAPACITY` corrigé (fait en section 1).
+- [x] Mauvais mot de passe : en v2, 1 Argon2 par password slot utilisé
+  (en général 1) + 1 pour l'en-tête caché (le backup identique est sauté).
+  Jusqu'à 8 + 2 au pire ; acceptable.
+- [ ] Écriture des slots en place : un plantage au milieu d'un slot le rend
+  illisible. Copie sur écriture à envisager (grosse refonte).
+- [ ] `open_recover` non exposé dans la GUI / le FFI.
 
 ## 4. Sécurité
 
