@@ -9,6 +9,12 @@
 #include <QUrl>
 #include <QMessageBox>
 #include <QFileDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QListWidget>
+#include <QLineEdit>
+#include <QVBoxLayout>
 #include <QListWidgetItem>
 #include <QFile>
 #include <QFileInfo>
@@ -76,7 +82,13 @@ MainWindow::MainWindow(QWidget* parent)
 
     // ── Menu actions → switch tabs ────────────────────────────────────────────
     connect(ui->actionNew,        &QAction::triggered, this, [this]{ ui->tabWidget->setCurrentIndex(1); });
-    connect(ui->actionMount,      &QAction::triggered, this, [this]{ ui->tabWidget->setCurrentIndex(1); });
+    connect(ui->actionMount,      &QAction::triggered, this, [this]{ ui->tabWidget->setCurrentIndex(0); });
+    connect(ui->actionRotate,     &QAction::triggered, this, &MainWindow::onRotateMasterKey);
+    connect(m_core, &VenomCore::rotationDone, this, &MainWindow::onRotationDone);
+    connect(ui->grpProtectHidden, &QGroupBox::toggled, this, [this](bool on) {
+        if (on) ui->chkRepair->setChecked(false);
+        ui->chkRepair->setEnabled(!on);
+    });
     connect(ui->actionKeyManager, &QAction::triggered, this, [this]{ ui->tabWidget->setCurrentIndex(2); });
 
     // ── Tab 2 — Create container ──────────────────────────────────────────────
@@ -469,6 +481,25 @@ void MainWindow::onCreateContainer()
     wipeString(pw2);
     if (!match) { wipeString(pw); QMessageBox::warning(this, {}, tr("Passphrases do not match.")); return; }
 
+    QString hiddenPw;
+    const quint64 sizeMB = static_cast<quint64>(ui->sbSize->value());
+    const quint64 hiddenMB = static_cast<quint64>(ui->sbHiddenSize->value());
+    if (ui->grpHidden->isChecked()) {
+        hiddenPw = ui->leHiddenPassword->text();
+        QString hiddenPw2 = ui->leHiddenConfirm->text();
+        QString error;
+        if (hiddenPw.isEmpty())                error = tr("Enter a password for the hidden volume.");
+        else if (hiddenPw != hiddenPw2)        error = tr("Hidden volume passwords do not match.");
+        else if (hiddenPw == pw)               error = tr("The hidden volume needs its own password.");
+        else if (hiddenMB * 2 > sizeMB)        error = tr("The hidden volume must be at most half of the container.");
+        wipeString(hiddenPw2);
+        if (!error.isEmpty()) {
+            wipeString(pw); wipeString(hiddenPw);
+            QMessageBox::warning(this, {}, error);
+            return;
+        }
+    }
+
     const quint8 cipher = static_cast<quint8>(ui->cbCipher->currentIndex());
     const quint8 kdf    = static_cast<quint8>(ui->cbKdf->currentIndex());
 
@@ -481,9 +512,10 @@ void MainWindow::onCreateContainer()
             recipientPaths << storeDir + m_keys.at(row).filename;
     }
 
-    m_core->createContainer(path, pw, static_cast<quint64>(ui->sbSize->value()),
-                            cipher, kdf, ui->leLabel->text().trimmed(), recipientPaths);
+    m_core->createContainer(path, pw, sizeMB, cipher, kdf, ui->leLabel->text().trimmed(),
+                            recipientPaths, hiddenPw, ui->grpHidden->isChecked() ? hiddenMB : 0);
     wipeString(pw);
+    wipeString(hiddenPw);
 }
 
 // ── Tab 2: Mount ──────────────────────────────────────────────────────────────
@@ -518,14 +550,20 @@ void MainWindow::onMount()
     if (vault.isEmpty()) { QMessageBox::warning(this, {}, tr("Enter the container path.")); return; }
     if (mp.isEmpty())    { QMessageBox::warning(this, {}, tr("Enter a mountpoint directory.")); return; }
 
-    // Create mountpoint directory if it doesn't exist yet
-    QDir().mkpath(mp);
+    MountRequest req;
+    req.vaultPath  = vault;
+    req.mountpoint = mp;
+    req.recover    = ui->chkRepair->isChecked();
+    if (ui->grpProtectHidden->isChecked()) {
+        req.protectHiddenPassword = ui->leProtectPassword->text();
+        if (req.protectHiddenPassword.isEmpty()) {
+            QMessageBox::warning(this, {}, tr("Enter the hidden volume password, or uncheck protection."));
+            return;
+        }
+    }
 
     if (ui->rbMountPassword->isChecked()) {
-        QString pw = ui->leMountPassword->text();
-        ui->leMountPassword->clear();
-        m_core->mountWithPassword(vault, mp, pw);
-        wipeString(pw);
+        req.password = ui->leMountPassword->text();
     } else {
         // Priority: selected key from the local store (path in UserRole), then external path
         QString kp;
@@ -538,10 +576,112 @@ void MainWindow::onMount()
             QMessageBox::warning(this, {}, tr("Select a key from the list or browse for a .key file."));
             return;
         }
-        QString pass = ui->leKeyPassphrase->text();
-        ui->leKeyPassphrase->clear();
-        m_core->mountWithKey(vault, mp, kp, pass);
-        wipeString(pass);
+        req.keyPath       = kp;
+        req.keyPassphrase = ui->leKeyPassphrase->text();
+    }
+    ui->leMountPassword->clear();
+    ui->leKeyPassphrase->clear();
+    ui->leProtectPassword->clear();
+    ui->chkRepair->setChecked(false);
+
+    // Create mountpoint directory if it doesn't exist yet
+    QDir().mkpath(mp);
+    m_core->mount(req);   // opens on a worker thread; the request is wiped there
+    wipeString(req.password);
+    wipeString(req.keyPassphrase);
+    wipeString(req.protectHiddenPassword);
+}
+
+// ── Container menu: master key rotation ───────────────────────────────────────
+
+void MainWindow::onRotateMasterKey()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Revoke access / change master key"));
+    auto* form = new QFormLayout;
+    auto* lePath = new QLineEdit(ui->leVaultPath->text().trimmed(), &dlg);
+    auto* btnBrowse = new QPushButton(tr("Browse…"), &dlg);
+    auto* pathRow = new QHBoxLayout;
+    pathRow->addWidget(lePath);
+    pathRow->addWidget(btnBrowse);
+    connect(btnBrowse, &QPushButton::clicked, &dlg, [&] {
+        const QString p = QFileDialog::getOpenFileName(&dlg, tr("Open container"), {},
+            tr("Venom container (*.vnm);;All files (*)"));
+        if (!p.isEmpty()) lePath->setText(p);
+    });
+    auto* leCurrent = new QLineEdit(&dlg);
+    auto* leNew     = new QLineEdit(&dlg);
+    auto* leConfirm = new QLineEdit(&dlg);
+    for (auto* le : {leCurrent, leNew, leConfirm}) le->setEchoMode(QLineEdit::Password);
+    leNew->setPlaceholderText(tr("Leave empty for key-only access"));
+    auto* keys = new QListWidget(&dlg);
+    keys->setSelectionMode(QAbstractItemView::MultiSelection);
+    const QString storeDir = VenomCore::keysDir();
+    for (const auto& k : m_core->localKeys()) {
+        auto* item = new QListWidgetItem(keyDisplayText(k), keys);
+        item->setData(Qt::UserRole, storeDir + k.filename);
+    }
+    form->addRow(tr("Container"), pathRow);
+    form->addRow(tr("Current password"), leCurrent);
+    form->addRow(tr("New password"), leNew);
+    form->addRow(tr("Confirm"), leConfirm);
+    form->addRow(tr("Keys keeping access"), keys);
+
+    auto* info = new QLabel(tr(
+        "Everyone not listed here loses access: a new master key is generated and "
+        "all data is re-encrypted. This takes as long as copying the container and "
+        "needs that much free disk space. The container must not be mounted. "
+        "A hidden volume, if any, is kept unchanged."), &dlg);
+    info->setWordWrap(true);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("Re-encrypt"));
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->addWidget(info);
+    layout->addLayout(form);
+    layout->addWidget(buttons);
+
+    const auto wipeFields = [&] { leCurrent->clear(); leNew->clear(); leConfirm->clear(); };
+    if (dlg.exec() != QDialog::Accepted) { wipeFields(); return; }
+
+    const QString path = lePath->text().trimmed();
+    QString current = leCurrent->text(), fresh = leNew->text(), confirm = leConfirm->text();
+    wipeFields();
+    QStringList keepKeys;
+    for (auto* item : keys->selectedItems()) keepKeys << item->data(Qt::UserRole).toString();
+
+    QString error;
+    if (path.isEmpty())                 error = tr("Choose a container.");
+    else if (fresh != confirm)          error = tr("New passwords do not match.");
+    else if (fresh.isEmpty() && keepKeys.isEmpty())
+                                        error = tr("Keep at least a password or a key, or nobody could open the container.");
+    for (const auto& m : m_core->mountedContainers())
+        if (QFileInfo(m.vaultPath) == QFileInfo(path)) error = tr("Unmount the container first.");
+    wipeString(confirm);
+    if (!error.isEmpty()) {
+        wipeString(current); wipeString(fresh);
+        QMessageBox::warning(this, {}, error);
+        return;
+    }
+
+    QStringList keepPasswords;
+    if (!fresh.isEmpty()) keepPasswords << fresh;
+    statusBar()->showMessage(tr("Re-encrypting %1…").arg(path));
+    m_core->rotateMasterKey(path, current, keepPasswords, keepKeys);
+    wipeString(current);
+    wipeString(fresh);
+    for (QString& p : keepPasswords) wipeString(p);
+}
+
+void MainWindow::onRotationDone(const QString& vaultPath, bool ok, const QString& error)
+{
+    if (ok) {
+        statusBar()->showMessage(tr("Master key changed: %1").arg(vaultPath), 8000);
+        QMessageBox::information(this, {}, tr("Access updated. Only the recipients you kept can open the container."));
+    } else {
+        statusBar()->clearMessage();
+        QMessageBox::warning(this, {}, tr("Re-encryption failed: %1\nThe container was not changed.").arg(error));
     }
 }
 
@@ -671,6 +811,9 @@ void MainWindow::onContainerCreated(const QString& path)
     ui->leLabel->clear();  // triggers textChanged → resets lePath to default
     ui->lePassword->clear();
     ui->leConfirm->clear();
+    ui->leHiddenPassword->clear();
+    ui->leHiddenConfirm->clear();
+    ui->grpHidden->setChecked(false);
     ui->sbSize->setValue(100);
 }
 

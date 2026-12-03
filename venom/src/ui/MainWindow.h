@@ -27,6 +27,10 @@ private slots:
     void onContainerCreated(const QString& path);
     void onKeyGenerated(const QString& path);
     void onError(const QString& message);
+    void onRotationDone(const QString& vaultPath, bool ok, const QString& error);
+
+    // Container menu
+    void onRotateMasterKey();
 
     // Tab 2 — Create
     void browseCreatePath();

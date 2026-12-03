@@ -22,6 +22,17 @@ struct MountedContainer {
     bool        isHidden  = false;
 };
 
+/** Everything needed to open and mount a container. */
+struct MountRequest {
+    QString vaultPath;
+    QString mountpoint;
+    QString password;               ///< used when keyPath is empty
+    QString keyPath;                ///< .key file, or empty
+    QString keyPassphrase;
+    QString protectHiddenPassword;  ///< non-empty: protected mode
+    bool    recover = false;        ///< repair after a crash
+};
+
 struct KeyEntry {
     QString     fingerprint;
     QString     label;
@@ -48,27 +59,31 @@ public:
 
     // ── Synchronous operations (run on calling thread) ────────────────────────
 
-    /** Create a new container. Emits containerCreated or errorOccurred. */
+    /** Create a new container (with a hidden volume if hiddenPassword is
+     *  not empty). Emits containerCreated or errorOccurred. */
     void createContainer(const QString&     path,
                          const QString&     password,
                          quint64            sizeMB,
                          quint8             cipher,
                          quint8             kdfProfile,
                          const QString&     label,
-                         const QStringList& recipientKeyPaths = {});
+                         const QStringList& recipientKeyPaths = {},
+                         const QString&     hiddenPassword = {},
+                         quint64            hiddenSizeMB = 0);
 
     // ── Async operations (spawn QThread internally) ───────────────────────────
 
-    /** Open + mount a container with a password. */
-    void mountWithPassword(const QString& vaultPath,
-                           const QString& mountpoint,
-                           const QString& password);
+    /** Open + mount, both on a worker thread (the KDF does not block the UI).
+     *  Emits mountStarted once mounted, or mountError. */
+    void mount(const MountRequest& request);
 
-    /** Open + mount a container with a private key file. */
-    void mountWithKey(const QString& vaultPath,
-                      const QString& mountpoint,
-                      const QString& keyPath,
-                      const QString& keyPassphrase);
+    /** Revoke access for real: new master key, data re-encrypted, only
+     *  `keepPasswords` and the keys in `keepKeyPaths` kept.  The container
+     *  must not be mounted.  Runs on a worker thread; emits rotationDone. */
+    void rotateMasterKey(const QString&     vaultPath,
+                         const QString&     currentPassword,
+                         const QStringList& keepPasswords,
+                         const QStringList& keepKeyPaths);
 
     /** Unmount a container. */
     void unmount(const QString& mountpoint);
@@ -105,6 +120,7 @@ signals:
     void mountError(const QString& mountpoint, const QString& error);
     void keyGenerated(const QString& path);
     void errorOccurred(const QString& message);
+    void rotationDone(const QString& vaultPath, bool ok, const QString& error);
 
 private:
     QList<MountedContainer> m_mounted;

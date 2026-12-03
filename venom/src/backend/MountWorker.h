@@ -8,22 +8,17 @@
 namespace Venom {
 
 /**
- * Worker thread that calls vnm_mount_blocking (which blocks until unmounted).
- * Emits Qt signals safely via QMetaObject::invokeMethod.
+ * Worker thread: opens the container (KDF, off the UI thread), then calls
+ * vnm_mount_blocking, which blocks until unmounted.
+ * Signals are delivered to VenomCore through queued connections.
  */
 class MountWorker : public QThread {
     Q_OBJECT
 
 public:
-    MountWorker(VnmHandle*     handle,
-                const QString& mountpoint,
-                VenomCore*     core,
-                QObject*       parent = nullptr)
-        : QThread(parent)
-        , m_handle(handle)
-        , m_mountpoint(mountpoint)
-        , m_core(core)
-    {}
+    MountWorker(const MountRequest& request, QObject* parent = nullptr)
+        : QThread(parent), m_request(request) {}
+    ~MountWorker() override;
 
     void run() override;
 
@@ -33,9 +28,8 @@ signals:
     void error(QString mountpoint, QString message);
 
 private:
-    VnmHandle* m_handle;
-    QString    m_mountpoint;
-    VenomCore* m_core;
+    MountRequest m_request;
+    void wipeSecrets();
 };
 
 } // namespace Venom

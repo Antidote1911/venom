@@ -3,6 +3,9 @@
 #include "Secret.h"
 #include <QFile>
 #include <QMetaType>
+#include <QThread>
+#include <memory>
+#include <vector>
 
 namespace Venom {
 
@@ -21,14 +24,19 @@ void VenomCore::createContainer(const QString&     path,
                                 quint8             cipher,
                                 quint8             kdfProfile,
                                 const QString&     label,
-                                const QStringList& recipientKeyPaths)
+                                const QStringList& recipientKeyPaths,
+                                const QString&     hiddenPassword,
+                                quint64            hiddenSizeMB)
 {
     char* err = nullptr;
-    VnmHandle* h = vnm_container_create(
+    const QByteArray labelUtf8 = label.toUtf8();
+    VnmHandle* h = vnm_container_create_ex(
         path.toUtf8().constData(),
         SecretUtf8(password).c_str(),
         sizeMB, cipher, kdfProfile,
-        label.isEmpty() ? nullptr : label.toUtf8().constData(),
+        label.isEmpty() ? nullptr : labelUtf8.constData(),
+        SecretUtf8(hiddenPassword).c_str(),
+        hiddenSizeMB,
         &err
     );
     if (!h) {
@@ -54,24 +62,12 @@ void VenomCore::createContainer(const QString&     path,
 
 // ── Mount ─────────────────────────────────────────────────────────────────────
 
-void VenomCore::mountWithPassword(const QString& vaultPath,
-                                  const QString& mountpoint,
-                                  const QString& password)
+void VenomCore::mount(const MountRequest& request)
 {
-    char* err = nullptr;
-    VnmHandle* h = vnm_container_open_password(
-        vaultPath.toUtf8().constData(),
-        SecretUtf8(password).c_str(),
-        &err
-    );
-    if (!h) {
-        QString msg = err ? QString::fromUtf8(err) : "Authentication failed";
-        vnm_free_string(err);
-        emit mountError(mountpoint, msg);
-        return;
-    }
-    auto* worker = new MountWorker(h, mountpoint, this, this);
-    connect(worker, &MountWorker::mounted, this, [this](Venom::MountedContainer info){
+    auto* worker = new MountWorker(request, this);
+    const QString vaultPath = request.vaultPath;
+    connect(worker, &MountWorker::mounted, this, [this, vaultPath](Venom::MountedContainer info){
+        info.vaultPath = vaultPath;
         addMounted(info);
         emit mountStarted(info);
     }, Qt::QueuedConnection);
@@ -87,39 +83,50 @@ void VenomCore::mountWithPassword(const QString& vaultPath,
     worker->start();
 }
 
-void VenomCore::mountWithKey(const QString& vaultPath,
-                             const QString& mountpoint,
-                             const QString& keyPath,
-                             const QString& keyPassphrase)
+// ── Master key rotation ───────────────────────────────────────────────────────
+
+void VenomCore::rotateMasterKey(const QString&     vaultPath,
+                                const QString&     currentPassword,
+                                const QStringList& keepPasswords,
+                                const QStringList& keepKeyPaths)
 {
-    char* err = nullptr;
-    VnmHandle* h = vnm_container_open_key(
-        vaultPath.toUtf8().constData(),
-        keyPath.toUtf8().constData(),
-        SecretUtf8(keyPassphrase).c_str(),
-        &err
-    );
-    if (!h) {
-        QString msg = err ? QString::fromUtf8(err) : "Key authentication failed";
-        vnm_free_string(err);
-        emit mountError(mountpoint, msg);
-        return;
-    }
-    auto* worker = new MountWorker(h, mountpoint, this, this);
-    connect(worker, &MountWorker::mounted, this, [this](Venom::MountedContainer info){
-        addMounted(info);
-        emit mountStarted(info);
-    }, Qt::QueuedConnection);
-    connect(worker, &MountWorker::gone, this, [this](QString mp){
-        removeMounted(mp);
-        emit mountGone(mp);
-    }, Qt::QueuedConnection);
-    connect(worker, &MountWorker::error, this, [this](QString mp, QString msg){
-        removeMounted(mp);
-        emit mountError(mp, msg);
-    }, Qt::QueuedConnection);
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-    worker->start();
+    // Shared, so the worker can wipe the passwords (QThread::create calls
+    // the lambda as const).
+    struct Secrets { QString current; QStringList keep; };
+    auto secrets = std::make_shared<Secrets>(Secrets{currentPassword, keepPasswords});
+    QThread* t = QThread::create([this, vaultPath, secrets, keepKeyPaths]() {
+        QString error;
+        bool ok = false;
+        char* err = nullptr;
+        VnmHandle* h = vnm_container_open_password(
+            vaultPath.toUtf8().constData(), SecretUtf8(secrets->current).c_str(), &err);
+        wipeString(secrets->current);
+        if (h) {
+            std::vector<std::unique_ptr<SecretUtf8>> pws;
+            std::vector<const char*> pwPtrs;
+            for (const QString& p : secrets->keep) {
+                pws.push_back(std::make_unique<SecretUtf8>(p));
+                pwPtrs.push_back(pws.back()->c_str());
+            }
+            QList<QByteArray> keys;
+            std::vector<const char*> keyPtrs;
+            for (const QString& k : keepKeyPaths) keys.append(k.toUtf8());
+            for (const QByteArray& k : keys) keyPtrs.push_back(k.constData());
+            // Consumes h, whatever the result.
+            ok = vnm_container_rotate_master_key(h, pwPtrs.data(), pwPtrs.size(),
+                                                 keyPtrs.data(), keyPtrs.size(), &err);
+        }
+        for (QString& p : secrets->keep) wipeString(p);
+        if (!ok) {
+            error = err ? QString::fromUtf8(err) : QStringLiteral("Rotation failed");
+            vnm_free_string(err);
+        }
+        QMetaObject::invokeMethod(this, [this, vaultPath, ok, error]{
+            emit rotationDone(vaultPath, ok, error);
+        }, Qt::QueuedConnection);
+    });
+    connect(t, &QThread::finished, t, &QObject::deleteLater);
+    t->start();
 }
 
 void VenomCore::unmount(const QString& mountpoint) {
