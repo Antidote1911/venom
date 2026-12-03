@@ -66,7 +66,7 @@ for real: new `K_master`, every used outer slot re-encrypted, recipient area
 rewritten with only the listed passwords / public keys and a new container
 nonce.  The work is done on a copy that atomically replaces the original.
 A revoked recipient who kept a copy of the old file can still read what it
-contained, nothing written afterwards.  Not yet exposed in the GUI.
+contained, nothing written afterwards.  GUI: Container → Revoke Access.
 
 ### Key Memory Protection
 
@@ -166,7 +166,7 @@ to it can overwrite the hidden volume once its free space at the start of the
 file runs out (it allocates from the lowest slot up). `VnmContainer::open_protected`
 opens the outer volume with the hidden password as well and keeps the hidden
 slots out of the allocator for that session; nothing about it is written to
-disk. It is not yet exposed in the GUI.
+disk. In the GUI: "Protect hidden volume" in the mount form.
 
 **Limits.**
 - After the hidden volume has been mounted, `rollback.json`

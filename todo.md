@@ -119,20 +119,34 @@ Format v2, sans lecture des conteneurs v1 (refusés avec un message clair).
 
 ## 5. FFI et GUI
 
-- [ ] **[confirmé]** `cargo clippy --workspace --all-targets` échoue : 14
-  erreurs dans `vnmcore-ffi` (fonctions publiques qui déréférencent des
-  pointeurs bruts sans être `unsafe`).
-- [ ] `cstr()` renvoie un `&'static str` : durée de vie mensongère.
-- [ ] `size_mb * 1024 * 1024` peut déborder.
-- [ ] `~/.config` codé en dur alors que la doc parle de `XDG_CONFIG_HOME`.
-- [ ] `on_mounted` est émis avant que le montage FUSE ait réussi :
-  l'interface affiche « monté » puis une erreur.
-- [ ] `mountWithPassword` et `mountWithKey` dupliquent 20 lignes de
-  connexions de signaux.
-- [ ] `vnm_unmount` renvoie toujours `false` sous Windows.
-- [ ] `winfsp.rs` ne compile plus : il utilise `FileBlock.next_slot`, ancien
-  format de fichier (avant `data_slots` / `index_chain`). Les accès aux
-  dossiers ont été portés sur le chaînage, pas la partie fichiers.
+- [x] **[confirmé]** `cargo clippy --workspace --all-targets` échoue : 14
+  erreurs dans `vnmcore-ffi`. → Fonctions `unsafe extern "C"` avec contrat
+  de sûreté ; clippy propre sur tout le workspace (Linux et cible Windows).
+- [x] `cstr()` renvoie un `&'static str` : durée de vie mensongère. →
+  `unsafe fn cstr<'a>`.
+- [x] `size_mb * 1024 * 1024` peut déborder. → `checked_mul`, erreur claire.
+- [x] `~/.config` codé en dur alors que la doc parle de `XDG_CONFIG_HOME`
+  (fait en section 4 : `paths::config_dir`).
+- [x] `on_mounted` est émis avant que le montage FUSE ait réussi. →
+  `driver::mount_with` : monte d'abord (`fuser::Session::new`), puis le
+  callback ; en cas d'échec seul `on_error` est appelé.
+- [x] `mountWithPassword` et `mountWithKey` dupliquent 20 lignes. →
+  `VenomCore::mount(MountRequest)` ; l'ouverture (KDF) se fait aussi dans le
+  thread du montage, la fenêtre ne gèle plus. `vaultPath` des volumes montés
+  enfin rempli.
+- [x] `vnm_unmount` renvoie toujours `false` sous Windows. →
+  `winfsp::unmount(mountpoint)`.
+- [x] `winfsp.rs` ne compile plus. → Moteur `op_*` extrait dans
+  `fs/engine.rs`, partagé par FUSE et WinFSP ; `winfsp.rs` réécrit sur
+  l'API réelle de `winfsp 0.13` (l'ancien code ne la suivait pas). Vérifié
+  par `cargo clippy --target x86_64-pc-windows-msvc` (voir STATUS.md), mais
+  **jamais exécuté sous Windows**.
+- [x] GUI : volume caché à la création, montage en mode protégé, réparation
+  (`open_recover`), révocation (`rotate_master_key`) ; FFI
+  `vnm_container_create_ex`, `vnm_container_open_ex`,
+  `vnm_container_rotate_master_key`.
+- [x] En passant : `statfs` comptait en blocs de 4 Kio au lieu de slots
+  (`df` affichait 8 Mo pour 64 Mo).
 
 ## 6. Propreté, documentation, CI
 

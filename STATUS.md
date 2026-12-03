@@ -1,6 +1,6 @@
 # Venom — Project Status
 
-> Last updated: 2026-06-03
+> Last updated: 2026-12-03
 
 ## What is Venom?
 
@@ -22,7 +22,7 @@ venom/
 │   │   │                hybrid_kem (X25519 + ML-KEM-1024), key file format
 │   │   ├── storage/     SlotStore (per-slot BLAKE3 key derivation, BLAKE3 Merkle tree),
 │   │   ├── storage/     SlotStore, VaultNode, DirectoryBlock, FileBlock
-│   │   └── fs/          VnmContainer API, FUSE (Unix), WinFSP (Windows)
+│   │   └── fs/          VnmContainer API, engine (shared op_* layer), FUSE (Unix), WinFSP (Windows)
 │   ├── tests/           54 integration tests
 │   └── examples/        mount_test — diagnostic CLI tool
 └── venom/        Qt6/C++20 frontend
@@ -35,7 +35,7 @@ venom/
 
 ## Done
 
-### Container format — `.vnm` (version 2; see FORMAT.md)
+### Container format — `.vnm` (version 3; see FORMAT.md)
 
 ```
 [0..512]         Outer header — sealed with K_master
@@ -182,19 +182,33 @@ container.list_recipients() -> Vec<RecipientInfo>
 container.read_node / write_node / update_node / free_node / flush
 ```
 
+### File system engine (`fs/engine.rs`)
+
+- [x] `VenomFs`: every operation is an `op_*` method returning `Result<T, errno>`,
+  shared by both drivers and tested without mounting
+- [x] Chunk-level LRU cache, write-through, index chains, checkpoints
+
 ### FUSE driver — Linux / macOS (`fs/fuse.rs`)
 
-- [x] `op_*` architecture (testable without mounting); thin `Filesystem` wrappers
-- [x] Full read/write support; in-memory cache; `FOPEN_DIRECT_IO`; `statfs()`
+- [x] Thin `fuser::Filesystem` adapter over the engine; `FOPEN_DIRECT_IO`
+- [x] `mount_with(…, on_mounted)`: the callback runs only once the kernel mount succeeded
+- [x] `statfs` in slot units (`df` shows the real capacity)
 - [x] Forward secrecy: freed slots overwritten; mount options hardened
 
 ### WinFSP driver — Windows (`fs/winfsp.rs`)
 
-- [x] `winfsp 0.13` `FileSystemContext` trait; all core ops implemented
-- [x] Case-insensitive paths, FILETIME, drive-letter mount, `Mutex<Inner>`
-- [x] Requires WinFSP installed (https://winfsp.dev)
+- [x] Thin `winfsp 0.13` `FileSystemContext` adapter over the same engine
+  (paths resolved from the root, case-sensitive names, FILETIME, drive letter or directory)
+- [x] `mount_with` / `unmount(mountpoint)`; external dismount detected
+- [x] Requires WinFSP installed (https://winfsp.dev); the DLL is delay-loaded
+- [x] Compile-checked from Linux:
+  `RUSTC_BOOTSTRAP=1 cargo clippy -p vnmcore -p vnmcore-ffi --target x86_64-pc-windows-msvc --no-default-features --features vnmcore-ffi/winfsp-docs`
+  (needs `clang-cl`, `llvm-lib` and `CC_x86_64_pc_windows_msvc=clang-cl`
+  `AR_x86_64_pc_windows_msvc=llvm-lib`; the `winfsp-docs` feature uses pre-generated
+  bindings and must never be used for a real build)
+- [ ] **Never run on Windows yet**
 
-### Tests — 43 total, all passing
+### Tests — all passing
 
 | Suite | Count | Covers |
 |-------|------:|--------|
@@ -204,7 +218,7 @@ container.read_node / write_node / update_node / free_node / flush
 | `recipient_tests` | 6 | slot bound to container and index, authenticated header fields, key slot mask, `rotate_master_key` |
 | `robustness_tests` | 4 | incremental Merkle, crash + `open_recover`, torn allocation block, checkpoint |
 | `rollback_tests` | 1 | locked concurrent updates, corrupt state file is an error |
-| inline (`fuse`, `merkle`, `locked_memory`) | 22 | FUSE operations, Merkle root format, one page per locked value |
+| inline (`engine`, `merkle`, `locked_memory`) | 23 | file system operations, Merkle root format, one page per locked value |
 
 ### GUI — Qt6/C++20
 
@@ -220,6 +234,7 @@ container.read_node / write_node / update_node / free_node / flush
 - [x] Parent directory created automatically on create
 - [x] `⚠ Key-only container` warning shown when password empty + key recipient selected
 - [x] Key recipients: accepts `.key` and `.pub` files; container file cleaned up on recipient error
+- [x] **Hidden volume** (optional group): own password + confirmation, size (at most half the container)
 
 #### Mount tab
 - [x] Mountpoint auto-filled from vault filename: `~/mnt/venom/<stem>/`
@@ -230,6 +245,13 @@ container.read_node / write_node / update_node / free_node / flush
 - [x] USB keys used directly from their path — never copied to local key store
 - [x] Public-only `.pub` keys hidden from mount list (can't decrypt)
 - [x] Clicking a key in the list is sufficient to mount (no path field to fill manually)
+- [x] Opening (KDF) runs on the mount worker thread: the window no longer freezes
+- [x] **Protect hidden volume** (protected mode) and **Repair** (`open_recover`) options
+- [x] "Mounted" is shown only once the mount succeeded
+
+#### Container menu
+- [x] **Revoke access / change master key** — `rotate_master_key` with a new password and/or
+  keys from the store; runs on a worker thread
 
 #### Key Manager
 - [x] **`Save to:` combo** — local store or any detected USB drive (`venom/` subfolder)
@@ -286,8 +308,8 @@ container.read_node / write_node / update_node / free_node / flush
 5. **Plaintext paths in config** — container locations visible in the config directory.
 6. **`.goutputstream-*` residues** — fixed with `FOPEN_DIRECT_IO`; clean:
    `find <mp> -name '.goutputstream-*' -delete`.
-7. **Hidden volume protection not in the GUI** — `VnmContainer::open_protected` exists in the core, but the GUI can neither create a hidden volume nor mount in protected mode.
-8. **WinFSP untested on real hardware** — driver compiles, no live session validated.
+7. **Hidden volume: protection is opt-in** — mounting the outer volume without "Protect hidden volume" can overwrite it.
+8. **WinFSP untested on real hardware** — driver compile-checked for Windows, no live session validated.
 9. **Unprotected `.key` files rely on filesystem permissions** — if no passphrase is
    set, file mode 0600 is the only protection. Use the Key Manager to add passphrase
    protection for any key that may be stored on a shared or backed-up volume.

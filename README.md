@@ -159,13 +159,15 @@ vnmcore/
     container/      header, recipient slots (password + hybrid KEM)
     crypto/         AEAD, Argon2id, X25519, ML-KEM-1024, key files
     fs/
-      container.rs  VnmContainer API (create, open, recipients)
-      fuse.rs       FUSE driver with chunk-level LRU cache
+      container.rs  VnmContainer API (create, open, recipients, rotation)
+      engine.rs     file system operations (op_*), chunk-level LRU cache
+      fuse.rs       FUSE driver (Unix) — adapter over the engine
+      winfsp.rs     WinFSP driver (Windows) — adapter over the engine
     storage/
       slot_store.rs encrypted slot I/O + allocation bitmap + generation counter
       vault_fs.rs   VaultNode types (Directory, File, FileData, FileIndex)
     locked_memory.rs  mlock wrapper for key material
-    rollback.rs       anti-rollback generation state (~/.config/venom/rollback.json)
+    rollback.rs       anti-rollback generation state (<config>/rollback.json)
 ```
 
 ### File storage model
